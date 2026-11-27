@@ -20,6 +20,12 @@ EnableUSBMassStorage=false
 InitiatorAkaiSerial=true
 ```
 
+### Optional: internal SCSI on the AKAI S2000
+
+The S2000 mainboard has an unpopulated footprint for an internal 50-pin SCSI connector. You can solder a 50-pin header to the board and connect a BlueSCSI v2 Desktop with a 50-pin ribbon cable. See the [AKAI S2000 internal SCSI mod](https://amazingdiy.wordpress.com/2013/01/20/akai-s2000-internal-scsi-mod/) for an example of fitting the header. The article describes the sampler-side modification, not validation of this firmware in an internal installation.
+
+Unplug the sampler before opening it. Before powering on, check pin 1 orientation, the BlueSCSI power supply, and termination for the complete SCSI bus, including any devices connected externally.
+
 ## Confirm the connection
 
 After reboot, open the BlueSCSI USB CDC port and send `PING` with an LF terminator. The firmware should answer `AKAI-LIST-1`. This checks the USB endpoint, not the SCSI bus. Then send `LIST` to fetch the sampler's RAM sample list. See the [USB CDC protocol reference](cdc-protocol.md) for framing, capability checks, and feature flags.
