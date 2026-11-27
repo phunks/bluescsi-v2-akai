@@ -1,0 +1,3058 @@
+diff --git a/lib/BlueSCSI_platform_RP2MCU/BlueSCSI_platform.cpp b/lib/BlueSCSI_platform_RP2MCU/BlueSCSI_platform.cpp
+index 3cf9f2e..9e70449 100644
+--- a/lib/BlueSCSI_platform_RP2MCU/BlueSCSI_platform.cpp
++++ b/lib/BlueSCSI_platform_RP2MCU/BlueSCSI_platform.cpp
+@@ -1448,6 +1448,18 @@ static bool usb_serial_connected()
+     return connected;
+ }
+ 
++static volatile bool g_usb_cdc_reserved = false;
++
++void platform_usb_reserve_cdc(bool reserved)
++{
++    g_usb_cdc_reserved = reserved;
++    if (reserved)
++    {
++        tud_cdc_read_flush();
++        tud_cdc_write_clear();
++    }
++}
++
+ // Send log data to USB UART if USB is connected.
+ // Data is retrieved from the shared log ring buffer and
+ // this function sends as much as fits in USB CDC buffer.
+@@ -1461,6 +1473,7 @@ static void usb_log_poll()
+ {
+     static uint32_t logpos = 0;
+ 
++    if (g_usb_cdc_reserved) return;
+     if (!usb_serial_connected()) return;
+ 
+ #ifdef PLATFORM_MASS_STORAGE
+@@ -1488,6 +1501,7 @@ static void usb_log_poll()
+ // Grab input from USB Serial terminal
+ static void usb_input_poll()
+ {
++    if (g_usb_cdc_reserved) return;
+     if (!usb_serial_connected()) return;
+ 
+ #ifdef PLATFORM_MASS_STORAGE
+diff --git a/lib/BlueSCSI_platform_RP2MCU/BlueSCSI_platform.h b/lib/BlueSCSI_platform_RP2MCU/BlueSCSI_platform.h
+index c50f32e..45927b6 100644
+--- a/lib/BlueSCSI_platform_RP2MCU/BlueSCSI_platform.h
++++ b/lib/BlueSCSI_platform_RP2MCU/BlueSCSI_platform.h
+@@ -204,6 +204,11 @@ void platform_reset_mcu();
+ // few milliseconds shouldn't disturb SCSI communication.
+ void platform_poll();
+ 
++/// @brief Switch USB CDC ownership between the AKAI protocol and the console.
++/// @param reserved True to suppress console I/O and clear pending CDC input and output;
++///                 false to restore console polling.
++void platform_usb_reserve_cdc(bool reserved);
++
+ // Returns the state of any platform-specific buttons.
+ // The returned value should be a mask for buttons 1-8 in bits 0-7 respectively,
+ // where '1' is a button pressed and '0' is a button released.
+diff --git a/src/BlueSCSI_akai_bulk_probe.h b/src/BlueSCSI_akai_bulk_probe.h
+new file mode 100644
+index 0000000..54c7cd2
+--- /dev/null
++++ b/src/BlueSCSI_akai_bulk_probe.h
+@@ -0,0 +1,311 @@
++/// @file
++/// @brief AKAI bulk PCM probe and upload helpers for the CDC dispatcher.
++#pragma once
++
++#include "BlueSCSI_akai_name.h"
++
++constexpr unsigned akaiBulkFrames = 2048;           ///< Maximum frames per bulk upload block.
++constexpr size_t akaiBulkBytes = 2 * akaiBulkFrames; ///< Maximum bytes per block of 16-bit PCM.
++
++/// @brief Send one PCM block while the sampler is in bulk mode.
++/// @param pcm PCM bytes to send.
++/// @param bytes Number of bytes in the block.
++/// @return SCSI command status, or -5 if CDC is disconnected.
++int akaiBulkBlock(const uint8_t *pcm, size_t bytes)
++{
++    if (!tud_cdc_connected()) return -5;
++    const uint8_t bulk[6] = {0x0c, 0, 0, uint8_t(bytes >> 8), uint8_t(bytes), 0x80};
++    return akaiCommand(bulk, nullptr, 0, pcm, bytes);
++}
++
++/// @brief Send the bulk sample header, wait for its ACK, and send the first PCM block.
++/// @param slot Destination sample slot.
++/// @param frames Total PCM frame count, which must be nonzero.
++/// @param rate Sample rate in Hz.
++/// @param probe Use probe diagnostics and the default BULKTEST name.
++/// @param pcm First PCM block.
++/// @param bytes Number of bytes in the first block.
++/// @param[out] response Buffer for the terminal CDC reply.
++/// @param capacity Size of the response buffer in bytes.
++/// @param name Optional override of 12 Akai character codes.
++/// @return The snprintf result for a terminal reply, or 0 when bulk mode remains active for more blocks.
++/// @note DONE means SCSI completion only; it does not verify the sample on the sampler.
++size_t akaiBulkStart(uint8_t slot, unsigned frames, unsigned rate, bool probe,
++                     const uint8_t *pcm, size_t bytes, char *response, size_t capacity,
++                     const uint8_t *name = nullptr)
++{
++    uint8_t raw[192] = {3, 1, 60, 12, 31, 22, 21, 30, 15, 29, 30, 10, 10, 10, 10, 0x80}; // BULKTEST
++    if (name)
++        memcpy(raw + 3, name, akaiNameBytes);
++    else if (!probe)
++    {
++        const uint8_t prefix[] = {32, 29, 30, 10, 12, 31, 22, 21, 10}; // "VST BULK "
++        memcpy(raw + 3, prefix, sizeof(prefix));
++        raw[12] = slot / 100;
++        raw[13] = (slot / 10) % 10;
++        raw[14] = slot % 10;
++    }
++    raw[19] = 3; // Play to sample end, no loops.
++    for (unsigned i = 0; i < 4; ++i)
++    {
++        raw[26 + i] = uint8_t(frames >> (8*i));
++        raw[34 + i] = uint8_t((frames - 1) >> (8*i));
++    }
++    raw[136] = raw[137] = 0xff; // No stereo partner.
++    raw[138] = uint8_t(rate);
++    raw[139] = uint8_t(rate >> 8);
++    uint8_t header[392] = {0xf0, 0x47, 0, 0x0b, 0x48, uint8_t(slot & 0x7f), uint8_t(slot >> 7)};
++    for (size_t i = 0; i < sizeof(raw); ++i)
++    {
++        header[7 + 2*i] = raw[i] & 0xf;
++        header[8 + 2*i] = raw[i] >> 4;
++    }
++    header[391] = 0xf7;
++
++    constexpr uint8_t mode[6] = {0x09, 0, 1, 1, 0, 0};
++    constexpr uint8_t send[6] = {0x0c, 0, 0, 1, 0x88, 0};
++    constexpr uint8_t ack[] = {0xf0, 0x47, 0, 0x16, 0x48, 0, 0xf7};
++    constexpr uint8_t sdsAck[] = {0xf0, 0x7e, 0, 0x7f, 0, 0xf7}; // CD3000XL header ACK, packet 0.
++    constexpr uint8_t waitPrefix[] = {0xf0, 0x7e, 0, 0x7c};
++    constexpr size_t waitSize = sizeof(waitPrefix) + 2;
++    // WAIT carries a 7-bit packet number. Preserve the CD3000XL's observed FF variant.
++    const auto matchesWaitPrefix = [&](const uint8_t *reply, size_t size) {
++        const size_t prefixSize = size < sizeof(waitPrefix) ? size : sizeof(waitPrefix);
++        return memcmp(reply, waitPrefix, prefixSize) == 0 &&
++               (size <= sizeof(waitPrefix) || reply[4] <= 0x7f || reply[4] == 0xff) &&
++               (size < waitSize || reply[5] == 0xf7);
++    };
++    // Capture unexpected replies for diagnosis, but do not widen ACK acceptance.
++    uint8_t pending[3] = {}, received[64] = {};
++    size_t count = 0, advertised = 0;
++    unsigned waits = 0;
++    int readStatus = 0;
++    bool headerAckFailed = false;
++    const char *stage = "enable";
++    int status = akaiCommand(mode);
++    if (status == 0)
++    {
++        stage = "initial-poll";
++        status = akaiCommand(akaiPoll, pending, sizeof(pending));
++        if (status == 0 && (pending[0] || pending[1] || pending[2]))
++        {
++            stage = "stale-reply";
++            status = -5;
++        }
++        if (status == 0 && !tud_cdc_connected()) status = -5;
++        if (status == 0)
++        {
++            stage = "header";
++            status = akaiCommand(send, nullptr, 0, header, sizeof(header));
++        }
++        if (status == 0)
++        {
++            stage = "header-ack";
++            bool ackReceived = false;
++            const uint32_t start = platform_millis();
++            while (tud_cdc_connected() && uint32_t(platform_millis() - start) < 5000)
++            {
++                status = akaiCommand(akaiPoll, pending, sizeof(pending));
++                if (status != 0) break;
++                const size_t chunk = (size_t(pending[0]) << 16) | (size_t(pending[1]) << 8) | pending[2];
++                if (chunk)
++                {
++                    advertised = chunk;
++                    if (chunk > sizeof(received) - count)
++                    {
++                        status = -6; // Don't issue a speculative partial SCSI read.
++                        break;
++                    }
++                    const uint8_t read[6] = {0x0e, 0, pending[0], pending[1], pending[2], 0};
++                    readStatus = status = akaiCommand(read, received + count, chunk);
++                    if (status != 0) break;
++                    count += chunk;
++                    // A poll chunk need not coincide with a SysEx boundary.
++                    while (count >= waitSize && matchesWaitPrefix(received, waitSize))
++                    {
++                        ++waits;
++                        count -= waitSize;
++                        memmove(received, received + waitSize, count);
++                    }
++                    if ((count == sizeof(ack) && memcmp(received, ack, count) == 0) ||
++                        (count == sizeof(sdsAck) && memcmp(received, sdsAck, count) == 0))
++                    {
++                        ackReceived = true;
++                        break;
++                    }
++                    const bool ackPrefix = count < sizeof(ack) && memcmp(received, ack, count) == 0;
++                    const bool sdsAckPrefix = count < sizeof(sdsAck) && memcmp(received, sdsAck, count) == 0;
++                    const bool partialWait = count < waitSize && matchesWaitPrefix(received, count);
++                    if (!ackPrefix && !sdsAckPrefix && !partialWait)
++                    {
++                        status = -6;
++                        break;
++                    }
++                }
++                platform_delay_ms_with_usb(10);
++                platform_reset_watchdog();
++            }
++            if (status == 0 && (!ackReceived || !tud_cdc_connected() || uint32_t(platform_millis() - start) >= 5000))
++                status = -5;
++            headerAckFailed = status != 0;
++        }
++        if (status == 0)
++        {
++            stage = "pcm";
++            status = akaiBulkBlock(pcm, bytes);
++        }
++    }
++    // Keep ReCycle mode open only between successfully transferred blocks.
++    if (status == 0 && bytes < 2 * frames)
++        return 0;
++    const int cleanup = akaiCommand(akaiDisable);
++    if (headerAckFailed)
++    {
++        constexpr char digits[] = "0123456789abcdef";
++        char hex[2 * sizeof(received) + 1];
++        for (size_t i = 0; i < count; ++i)
++        {
++            hex[2*i] = digits[received[i] >> 4];
++            hex[2*i + 1] = digits[received[i] & 0xf];
++        }
++        hex[2*count] = '\0';
++        return snprintf(response, capacity,
++                        "ERR bulk-header-ack %d; disable %d; pending=%u waits=%u captured=%u read_status=%d reply=%s\n",
++                        status, cleanup, unsigned(advertised), waits, unsigned(count), readStatus, count ? hex : "-");
++    }
++    if (status != 0 || cleanup != 0)
++        return snprintf(response, capacity, "ERR bulk-%s %d; disable %d\n", stage, status, cleanup);
++    // SCSI completion only. The host must check sample inventory and readback.
++    return snprintf(response, capacity, "DONE\n");
++}
++
++/// @brief Run a single-block bulk upload probe at 44100 Hz.
++/// @param input Lowercase hex for one slot byte followed by 2048 frames of 16-bit PCM.
++/// @param[out] response Buffer for the CDC reply.
++/// @param capacity Size of the response buffer in bytes.
++/// @return The snprintf result for the DONE or ERR reply.
++size_t akaiRunBulkProbe(const char *input, char *response, size_t capacity)
++{
++    static uint8_t pcm[akaiBulkBytes];
++    uint8_t slot;
++    if (!akaiDecode(input, &slot, 1) || !akaiDecode(input + 2, pcm, sizeof(pcm)))
++        return snprintf(response, capacity, "ERR bulk-input\n");
++    return akaiBulkStart(slot, akaiBulkFrames, 44100, true, pcm, sizeof(pcm), response, capacity);
++}
++
++/// @brief Tracks one streaming bulk PCM upload over USB CDC.
++/// @details The first line supplies the header and first PCM block. Later lines supply the
++///          remaining blocks. Completion or an abort clears the active state and attempts
++///          to disable MIDI-over-SCSI mode.
++struct AkaiBulkUpload
++{
++    size_t remaining = 0;     ///< Number of PCM bytes still expected; zero means inactive.
++    uint32_t last = 0;        ///< Inactivity timer baseline in milliseconds, refreshed after each accepted non-final block.
++    uint32_t rxUs = 0;        ///< Accumulated time spent receiving CDC lines, in microseconds.
++    uint32_t decodeUs = 0;    ///< Accumulated payload parsing and decoding time, in microseconds.
++    uint32_t firstScsiUs = 0; ///< Time spent handling the bulk header and first block over SCSI, in microseconds.
++    uint32_t pcmScsiUs = 0;   ///< Accumulated SCSI time for continuation blocks, in microseconds.
++    unsigned blocks = 0;     ///< Number of PCM block attempts counted for the timing log.
++
++    /// @brief Log the accumulated CDC receive, decode and SCSI transfer timings.
++    /// @param result Label describing how the upload ended.
++    void logTiming(const char *result) const
++    {
++        logmsg("Akai Bulk ", result, " blocks=", (int)blocks, " cdc_line_us=", (int)rxUs,
++               " decode_us=", (int)decodeUs, " header_first_scsi_us=", (int)firstScsiUs,
++               " remaining_pcm_scsi_us=", (int)pcmScsiUs);
++    }
++
++    /// @brief Clear upload state and disable the sampler's MIDI-over-SCSI mode.
++    /// @return Status of the disable command.
++    int stop()
++    {
++        remaining = 0;
++        return akaiCommand(akaiDisable);
++    }
++
++    /// @brief Process one bulk upload header-and-data line or continuation block.
++    /// @param start True for an upload header followed by its first PCM block.
++    /// @param named True if the header includes an explicit sample name.
++    /// @param input Lowercase hex payload, without the command prefix.
++    /// @param length Number of payload characters.
++    /// @param lineUs Time spent receiving the CDC line, in microseconds.
++    /// @param[out] response Buffer for the ACK, DONE or ERR reply.
++    /// @param capacity Size of the response buffer in bytes.
++    /// @return The snprintf result for the ACK, DONE or ERR reply.
++    size_t receive(bool start, bool named, const char *input, size_t length, uint32_t lineUs,
++                   char *response, size_t capacity)
++    {
++        static uint8_t pcm[akaiBulkBytes];
++        if (!remaining)
++        {
++            rxUs = decodeUs = firstScsiUs = pcmScsiUs = 0;
++            blocks = 0;
++        }
++        rxUs += lineUs;
++        const uint32_t decodeStart = time_us_32();
++        if (start && !remaining)
++        {
++            uint8_t meta[6 + akaiNameBytes]; // Slot, uint24 LE frames, uint16 LE rate, optional name.
++            const size_t metaBytes = named ? sizeof(meta) : 6;
++            if (length >= 2 * metaBytes && akaiDecode(input, meta, metaBytes))
++            {
++                const unsigned frames = unsigned(meta[1]) | (unsigned(meta[2]) << 8) | (unsigned(meta[3]) << 16);
++                const unsigned rate = unsigned(meta[4]) | (unsigned(meta[5]) << 8);
++                const bool validName = !named || akaiValidName(meta + 6);
++                const size_t bytes = frames > akaiBulkFrames ? akaiBulkBytes : 2 * frames;
++                // BHDR supplies a uint24 count. Only one PCM block is buffered;
++                // the host checks sampler RAM before requesting the full length.
++                if ((rate == 22050 || rate == 44100) && frames > 0 && validName &&
++                    length == 2 * (metaBytes + bytes) && akaiDecode(input + 2 * metaBytes, pcm, bytes))
++                {
++                    const uint32_t scsiStart = time_us_32();
++                    decodeUs += scsiStart - decodeStart;
++                    const size_t reply = akaiBulkStart(meta[0], frames, rate, false, pcm, bytes, response, capacity, named ? meta + 6 : nullptr);
++                    firstScsiUs = time_us_32() - scsiStart;
++                    ++blocks;
++                    if (reply)
++                    {
++                        logTiming(response[0] == 'D' ? "done" : "start-error");
++                        return reply;
++                    }
++                    remaining = 2 * frames - bytes;
++                    last = platform_millis();
++                    return snprintf(response, capacity, "ACK\n");
++                }
++            }
++        }
++        else if (!start && remaining)
++        {
++            const size_t bytes = remaining > akaiBulkBytes ? akaiBulkBytes : remaining;
++            if (length == 2 * bytes && akaiDecode(input, pcm, bytes))
++            {
++                const uint32_t scsiStart = time_us_32();
++                decodeUs += scsiStart - decodeStart;
++                const int status = akaiBulkBlock(pcm, bytes);
++                pcmScsiUs += time_us_32() - scsiStart;
++                ++blocks;
++                if (status != 0)
++                {
++                    logTiming("pcm-error");
++                    return snprintf(response, capacity, "ERR bulk-pcm %d; disable %d\n", status, stop());
++                }
++                remaining -= bytes;
++                if (remaining)
++                {
++                    last = platform_millis();
++                    return snprintf(response, capacity, "ACK\n");
++                }
++                const int cleanup = stop();
++                logTiming(cleanup ? "disable-error" : "done");
++                if (cleanup != 0)
++                    return snprintf(response, capacity, "ERR bulk-disable %d\n", cleanup);
++                return snprintf(response, capacity, "DONE\n");
++            }
++        }
++        decodeUs += time_us_32() - decodeStart;
++        const int cleanup = remaining ? stop() : 0;
++        logTiming("input-error");
++        return snprintf(response, capacity, "ERR bulk-input; disable %d\n", cleanup);
++    }
++};
+\ No newline at end of file
+diff --git a/src/BlueSCSI_akai_bulk_read.h b/src/BlueSCSI_akai_bulk_read.h
+new file mode 100644
+index 0000000..5be703d
+--- /dev/null
++++ b/src/BlueSCSI_akai_bulk_read.h
+@@ -0,0 +1,98 @@
++/// @file
++/// @brief AKAI bulk PCM readback over SCSI.
++#pragma once
++
++constexpr unsigned akaiBulkReadMaxFrames = 2048; ///< Maximum PCM frames per CDC bulk read request.
++constexpr size_t akaiBulkReadBlockBytes = 2048;   ///< Maximum bytes per SCSI data block within a bulk read.
++
++/// @brief Read a bounded range of 16-bit PCM from the sampler's bulk queue.
++/// @param args Sample index, 32-bit frame offset and 16-bit frame count (both big-endian).
++/// @param[out] response Buffer for an OK line with hex-encoded wire bytes, or an ERR line.
++/// @param capacity Size of the response buffer in bytes.
++/// @return On success, the reply length including LF; on error, the snprintf result
++///         (the length before truncation, excluding the null terminator).
++/// @note Successful reads preserve wire byte order; the host interprets the PCM.
++size_t akaiBulkRead(const uint8_t (&args)[7], char *response, size_t capacity)
++{
++    const unsigned index = args[0];
++    const uint32_t offset = (uint32_t(args[1]) << 24) | (uint32_t(args[2]) << 16) |
++                            (uint32_t(args[3]) << 8) | args[4];
++    const unsigned frames = (unsigned(args[5]) << 8) | args[6];
++    if (!frames || frames > akaiBulkReadMaxFrames || offset >= 0xffffff || frames > 0xffffff - offset ||
++        capacity < 4 + 4 * frames)
++        return snprintf(response, capacity, "ERR invalid-bulk-read-range\n");
++
++    constexpr uint8_t mode[6] = {0x09, 0, 1, 1, 0, 0};
++    // Lakai's receive queue uses the control byte, not the ordinary MIDI queue.
++    constexpr uint8_t bulkPoll[6] = {0x0d, 0, 0, 0, 0, 0x80};
++    constexpr uint8_t send[6] = {0x0c, 0, 0, 0, 18, 0};
++    alignas(4) static uint8_t pcm[akaiBulkReadBlockBytes];
++    const size_t total = 2 * frames;
++    uint32_t advertised = 0;
++    const char *stage = "enable";
++    int status = akaiCommand(mode);
++    auto transfer = [&]() -> int {
++        stage = "initial-poll";
++        uint8_t pending[3] = {};
++        int result = akaiCommand(akaiPoll, pending, sizeof(pending));
++        if (result != 0) return result;
++        if (pending[0] || pending[1] || pending[2]) return -6;
++
++        uint8_t request[18] = {0xf0, 0x47, 0, 0x0c, 0x48, uint8_t(index & 127), uint8_t(index >> 7)};
++        for (unsigned i = 0; i < 4; ++i)
++        {
++            request[7 + i] = (offset >> (7*i)) & 127;
++            request[11 + i] = (frames >> (7*i)) & 127;
++        }
++        request[15] = 1;
++        request[17] = 0xf7;
++        stage = "request";
++        if (!tud_cdc_connected()) return -5;
++        result = akaiCommand(send, nullptr, 0, request, sizeof(request));
++        if (result != 0) return result;
++
++        stage = "ready";
++        const uint32_t start = platform_millis();
++        do
++        {
++            if (!tud_cdc_connected()) return -5;
++            platform_reset_watchdog();
++            result = akaiCommand(bulkPoll, pending, sizeof(pending));
++            if (result != 0) return result;
++            advertised = (uint32_t(pending[0]) << 16) | (uint32_t(pending[1]) << 8) | pending[2];
++            if (advertised) break;
++            platform_delay_ms_with_usb(10);
++        } while (uint32_t(platform_millis() - start) < 2000);
++        if (!advertised) return -5;
++        stage = "length";
++        if (advertised != total) return -6;
++
++        stage = "data";
++        constexpr char hex[] = "0123456789abcdef";
++        for (size_t offsetBytes = 0; offsetBytes < total;)
++        {
++            if (!tud_cdc_connected()) return -5;
++            const size_t bytes = total - offsetBytes > sizeof(pcm) ? sizeof(pcm) : total - offsetBytes;
++            const uint8_t read[6] = {0x0e, 0, 0, uint8_t(bytes >> 8), uint8_t(bytes), 0x80};
++            platform_reset_watchdog();
++            result = akaiCommand(read, pcm, bytes); // Requires exact DATA IN and command completion.
++            if (result != 0) return result;
++            for (size_t i = 0; i < bytes; ++i)
++            {
++                response[3 + 2*(offsetBytes + i)] = hex[pcm[i] >> 4];
++                response[4 + 2*(offsetBytes + i)] = hex[pcm[i] & 15];
++            }
++            offsetBytes += bytes;
++        }
++        return tud_cdc_connected() ? 0 : -5;
++    };
++    if (status == 0) status = transfer();
++    const int cleanup = akaiCommand(akaiDisable);
++    if (status != 0 || cleanup != 0)
++        return snprintf(response, capacity, "ERR bulk-read-%s %d; bytes %lu/%lu; disable %d\n",
++                        status ? stage : "disable", status ? status : cleanup,
++                        (unsigned long)advertised, (unsigned long)total, cleanup);
++    memcpy(response, "OK ", 3);
++    response[3 + 2*total] = '\n';
++    return 4 + 2*total;
++}
+\ No newline at end of file
+diff --git a/src/BlueSCSI_akai_global.h b/src/BlueSCSI_akai_global.h
+new file mode 100644
+index 0000000..6561aff
+--- /dev/null
++++ b/src/BlueSCSI_akai_global.h
+@@ -0,0 +1,83 @@
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++constexpr size_t akaiGlobalBytes = 48; ///< Decoded RMDATA/MDATA block.
++constexpr size_t akaiGlobalFrameBytes = 6 + 2 * akaiGlobalBytes;
++
++/// @brief Decode an exact MDATA frame, checking device, framing and nibble ranges.
++inline bool akaiGlobalDecode(const uint8_t *frame, size_t size, uint8_t *block)
++{
++    constexpr uint8_t prefix[] = {0xf0, 0x47, 0, 0x11, 0x48};
++    if (size != akaiGlobalFrameBytes || memcmp(frame, prefix, sizeof(prefix)) || frame[size - 1] != 0xf7)
++        return false;
++    for (size_t i = 0; i < akaiGlobalBytes; ++i)
++    {
++        const uint8_t lo = frame[5 + 2*i], hi = frame[6 + 2*i];
++        if (lo > 15 || hi > 15) return false;
++        block[i] = lo | (hi << 4);
++    }
++    return true;
++}
++
++/// @brief Allow changes only to Program Change and master tuning fields.
++/// @note Preserve all other bytes, including output level and undocumented bytes.
++inline const char *akaiGlobalValidate(const uint8_t *before, const uint8_t *after)
++{
++    for (size_t i = 3; i < akaiGlobalBytes; ++i)
++        if (i != 6 && i != 7 && before[i] != after[i]) return "protected-global-field";
++    if (memcmp(before, after, 3) && (after[1] > 1 || after[2] > 1 ||
++                                    (after[0] > 15 && (after[0] != before[0] || (after[2] && !after[1])))))
++        return "invalid-global-program-change";
++    if (before[6] != after[6] && after[6] > 100) return "invalid-global-fine-tune";
++    // Semitones + 9 encoded as signed two's complement: -41..59.
++    if (before[7] != after[7] && after[7] > 59 && after[7] < 215) return "invalid-global-tune";
++    return nullptr;
++}
++
++/// @brief Read Global data, or compare-and-write a complete block and verify it by reading again.
++/// @param before Original decoded block, or nullptr for a read.
++/// @param after Desired decoded block (used only for writes).
++/// @param reply Raw MDATA reply buffer, returned to the CDC client on success.
++/// @param size Length of the last exchange reply.
++/// @param error Guard failure; caller initializes to nullptr.
++/// @param exchange Callback issuing one SysEx request and collecting its reply.
++/// @param connected Callback checking whether the CDC client is still connected.
++/// @param settle Callback giving the sampler time to apply the write.
++/// @return Initial read transport status, or 0 (check error before treating as success).
++/// @note A post-write error does not imply unchanged sampler state; never retry the write here.
++template <typename Exchange, typename Connected, typename Settle>
++int akaiGlobalAccess(const uint8_t *before, const uint8_t *after, uint8_t *reply, size_t &size,
++                     const char *&error, Exchange exchange, Connected connected, Settle settle)
++{
++    auto fail = [&error](const char *reason) { error = reason; return 0; };
++    if (before && (error = akaiGlobalValidate(before, after))) return 0;
++    constexpr uint8_t read[] = {0xf0, 0x47, 0, 0x10, 0x48, 0xf7};
++    if (!connected()) return fail("disconnected");
++    const int status = exchange(read, sizeof(read));
++    if (status) return status;
++    uint8_t actual[akaiGlobalBytes];
++    if (!akaiGlobalDecode(reply, size, actual)) return fail("invalid-global-reply");
++    if (!before) return 0;
++    if (memcmp(actual, before, sizeof(actual))) return fail("global-header-changed");
++    if (!memcmp(actual, after, sizeof(actual))) return 0;
++
++    uint8_t write[akaiGlobalFrameBytes] = {0xf0, 0x47, 0, 0x11, 0x48};
++    for (size_t i = 0; i < akaiGlobalBytes; ++i)
++    {
++        write[5 + 2*i] = after[i] & 15;
++        write[6 + 2*i] = after[i] >> 4;
++    }
++    write[sizeof(write) - 1] = 0xf7;
++    if (!connected()) return fail("disconnected");
++    if (exchange(write, sizeof(write))) return fail("global-write-not-acknowledged");
++    constexpr uint8_t ack[] = {0xf0, 0x47, 0, 0x16, 0x48, 0, 0xf7};
++    if (size != sizeof(ack) || memcmp(reply, ack, sizeof(ack)))
++        return fail("global-write-not-acknowledged");
++    settle();
++    if (!connected() || exchange(read, sizeof(read)) || !akaiGlobalDecode(reply, size, actual) ||
++        memcmp(actual, after, sizeof(actual))) return fail("global-write-readback-mismatch");
++    return 0;
++}
+\ No newline at end of file
+diff --git a/src/BlueSCSI_akai_hardware.h b/src/BlueSCSI_akai_hardware.h
+new file mode 100644
+index 0000000..ece0faa
+--- /dev/null
++++ b/src/BlueSCSI_akai_hardware.h
+@@ -0,0 +1,41 @@
++/// @file
++/// @brief Decode RSTAT telemetry without inferring physical board presence.
++#pragma once
++
++/// @brief Validate a device-0 S1000-style STAT reply and format the HWSTAT response.
++/// @param reply Complete AKAI STAT SysEx frame, including the framing bytes.
++/// @param size Frame length in bytes.
++/// @param[out] response Buffer for one LF-terminated CDC response line (`OK` with JSON, or `ERR`).
++/// @param capacity Output buffer capacity in bytes, including room for the terminating NUL.
++/// @return Number of bytes written, excluding the NUL, or zero if formatting fails or the line does not fit.
++/// @note STAT reports addressable sample RAM (two bytes per sample word), not physical board presence.
++///       Board status `unknown` means it could not be determined, not that the board is absent.
++size_t akaiHardwareReport(const uint8_t *reply, size_t size, char *response, size_t capacity)
++{
++    constexpr uint8_t prefix[] = {0xf0, 0x47, 0, 0x01, 0x48};
++    bool valid = size >= sizeof(prefix) + 1 && !memcmp(reply, prefix, sizeof(prefix)) && reply[size - 1] == 0xf7;
++    for (size_t i = sizeof(prefix); valid && i < size - 1; ++i) valid = reply[i] < 0x80;
++    const char *error = valid ? nullptr : "invalid-stat-reply";
++    const uint8_t *data = valid ? reply + sizeof(prefix) : nullptr;
++    uint32_t total = 0, free = 0;
++    if (valid && size != sizeof(prefix) + 15 + 1)
++        error = "unsupported-stat-layout";
++    if (!error)
++    {
++        auto septets = [data](size_t offset, unsigned count) {
++            uint32_t value = 0;
++            for (unsigned i = 0; i < count; ++i) value |= uint32_t(data[offset + i]) << (7 * i);
++            return value;
++        };
++        total = septets(6, 4);
++        free = septets(10, 4);
++        const uint32_t blocks = septets(2, 2);
++        if (!blocks || septets(4, 2) > blocks || !total || free > total) error = "invalid-stat-counters";
++    }
++    const int length = error ? snprintf(response, capacity, "ERR %s\n", error) :
++        snprintf(response, capacity, "OK {\"sample_ram_total_bytes\":%lu,\"sample_ram_free_bytes\":%lu,"
++                 "\"stat_version_raw\":[%u,%u],\"boards\":{\"eb16\":\"unknown\",\"ib304f\":\"unknown\","
++                 "\"ibm208p\":\"unknown\",\"simm\":\"unknown\",\"flash_rom\":\"unknown\"}}\n",
++                 static_cast<unsigned long>(total * 2), static_cast<unsigned long>(free * 2), unsigned(data[0]), unsigned(data[1]));
++    return length >= 0 && size_t(length) < capacity ? size_t(length) : 0;
++}
+\ No newline at end of file
+diff --git a/src/BlueSCSI_akai_loop_clear.h b/src/BlueSCSI_akai_loop_clear.h
+new file mode 100644
+index 0000000..31954e1
+--- /dev/null
++++ b/src/BlueSCSI_akai_loop_clear.h
+@@ -0,0 +1,22 @@
++/// @file
++/// @brief Validation for CD3000XL loop clearing.
++#pragma once
++
++/// @brief Check that CSET can accept an unlooped CD3000XL header.
++/// @param byte Callable returning a header byte at the given offset.
++/// @param le32 Callable returning a little-endian 32-bit header field at the given offset.
++/// @return True if the header, playback range and cleared loop fields pass validation.
++template <typename Byte, typename Le32>
++bool akaiValidLoopClear(Byte byte, Le32 le32)
++{
++    if ((byte(0) != 3 && byte(0) != 0x83) || byte(15) != 0x80 || byte(16) != 0 ||
++        (byte(19) != 2 && byte(19) != 3) ||
++        le32(30) > le32(34) || le32(34) >= le32(26) ||
++        le32(38) != 0 || byte(42) != 0 || byte(43) != 0 || le32(44) != 1)
++        return false;
++    for (unsigned off = 38; off < 134; off += 12)
++    {
++        if (byte(off + 10) != 0 || byte(off + 11) != 0) return false;
++    }
++    return true;
++}
+\ No newline at end of file
+diff --git a/src/BlueSCSI_akai_multi.h b/src/BlueSCSI_akai_multi.h
+new file mode 100644
+index 0000000..01bf9cf
+--- /dev/null
++++ b/src/BlueSCSI_akai_multi.h
+@@ -0,0 +1,206 @@
++/// @file
++/// @brief AKAI Multi and Part reads and guarded field writes.
++#pragma once
++
++#include "BlueSCSI_akai_name.h"
++
++constexpr uint8_t akaiMultiHeader = 0xff; ///< Selects the Multi header rather than an individual Part (0 to 15).
++constexpr size_t akaiMultiHeaderBytes = 32; ///< Decoded size of the Multi header in bytes.
++constexpr size_t akaiMultiPartBytes = 192; ///< Decoded size of one Part block in bytes.
++constexpr size_t akaiMultiAssignBytes = 3 + 2 * akaiNameBytes;
++
++/// @brief Check whether a selector addresses a Multi header or Part.
++/// @param target Multi header selector (0xff), or zero-based Part index.
++/// @return True for the Multi header selector or a Part index from 0 to 15.
++bool akaiMultiTarget(uint8_t target) { return target == akaiMultiHeader || target < 16; }
++
++/// @brief Get the decoded block size for a valid Multi/Part selector.
++/// @param target A selector accepted by akaiMultiTarget().
++/// @return 32 bytes for the Multi header or 192 bytes for a Part.
++size_t akaiMultiSize(uint8_t target) { return target == akaiMultiHeader ? akaiMultiHeaderBytes : akaiMultiPartBytes; }
++
++/// @brief Get the wire width of the proposed field; the allowlist is checked separately.
++size_t akaiMultiFieldSize(uint8_t target, uint8_t offset)
++{
++    return target == akaiMultiHeader && offset == 3 ? akaiNameBytes : 1;
++}
++
++/// @brief Validate the decoded MSET payload length before accessing the block or field.
++bool akaiMultiWriteSize(const uint8_t *args, size_t size)
++{
++    return size >= 2 && akaiMultiTarget(args[0]) && size == 2 + akaiMultiSize(args[0]) + akaiMultiFieldSize(args[0], args[1]);
++}
++
++/// @brief Build the common prefix for a Multi/Part read or field write.
++/// @param[out] request Buffer for the 12-byte prefix; the caller appends data and/or the terminator.
++/// @param opcode SysEx opcode (0x41 for a read, 0x42 for a field write).
++/// @param target Valid Multi/Part selector.
++/// @param offset Start offset within the decoded block.
++/// @param count Number of decoded bytes to read or write.
++void akaiMultiRequest(uint8_t *request, uint8_t opcode, uint8_t target, uint8_t offset, uint8_t count)
++{
++    const bool part = target != akaiMultiHeader;
++    const uint8_t prefix[] = {0xf0, 0x47, 0, opcode, 0x48, uint8_t(part ? target : 0), 0, uint8_t(part),
++                              uint8_t(offset & 127), uint8_t(offset >> 7), uint8_t(count & 127), uint8_t(count >> 7)};
++    memcpy(request, prefix, sizeof(prefix));
++}
++
++/// @brief Validate the reply framing and decode a complete Multi/Part block.
++/// @param reply Full SysEx reply.
++/// @param size Reply length in bytes.
++/// @param target Expected Multi/Part selector.
++/// @param[out] raw Buffer with room for akaiMultiSize(target) bytes.
++/// @return True if the reply matches the target and all nibbles are valid.
++bool akaiMultiDecode(const uint8_t *reply, size_t size, uint8_t target, uint8_t *raw)
++{
++    const size_t count = akaiMultiSize(target);
++    uint8_t prefix[12];
++    akaiMultiRequest(prefix, 0x42, target, 0, count);
++    if (size != sizeof(prefix) + 2 * count + 1 || memcmp(reply, prefix, sizeof(prefix)) || reply[size - 1] != 0xf7)
++        return false;
++    for (size_t i = 0; i < count; ++i)
++    {
++        const uint8_t lo = reply[12 + 2*i], hi = reply[13 + 2*i];
++        if (lo > 15 || hi > 15) return false;
++        raw[i] = lo | (hi << 4);
++    }
++    return true;
++}
++
++/// @brief Send one MIDI Program Change and verify all 16 Part assignments.
++/// @note The caller must ensure a unique resident MIDI Program number and put the sampler in Multi mode.
++template <typename Exchange, typename Send, typename Connected, typename Settle>
++const char *akaiMultiAssign(const uint8_t *args, uint8_t *reply, size_t &size, Exchange exchange,
++                            Send send, Connected connected, Settle settle)
++{
++    const uint8_t target = args[0], channel = args[1], number = args[2];
++    const uint8_t *before = args + 3, *wanted = before + akaiNameBytes;
++    if (target >= 16 || channel >= 16 || number >= 128 || !akaiValidName(before, true) || !akaiValidName(wanted))
++        return "invalid-multi-assignment";
++    uint8_t names[16][akaiNameBytes];
++    auto scan = [&](bool verify) -> const char * {
++        for (uint8_t part = 0; part < 16; ++part)
++        {
++            uint8_t request[13], raw[akaiMultiPartBytes];
++            akaiMultiRequest(request, 0x41, part, 0, akaiMultiPartBytes);
++            request[12] = 0xf7;
++            if (!connected() || exchange(request, sizeof(request)) || !akaiMultiDecode(reply, size, part, raw))
++                return verify ? "multi-assignment-readback-failed" : "multi-assignment-preflight-failed";
++            const uint8_t ch = raw[0x10];
++            if (!verify && (part == target ? ch != channel : ch == 255 || (ch < 15 ? ch : 15) == channel))
++                return "multi-assignment-channel-conflict";
++            if (verify)
++            {
++                if (memcmp(raw + 3, part == target ? wanted : names[part], akaiNameBytes))
++                    return "multi-assignment-readback-mismatch";
++            }
++            else memcpy(names[part], raw + 3, akaiNameBytes);
++        }
++        return nullptr;
++    };
++    if (const char *error = scan(false)) return error;
++    if (memcmp(names[target], before, akaiNameBytes)) return "multi-assignment-target-changed";
++    if (!memcmp(before, wanted, akaiNameBytes)) return nullptr;
++    if (!connected()) return "disconnected";
++    const uint8_t cdb[6] = {0x0c, 0, 0, 0, 2, 0};
++    const uint8_t midi[] = {uint8_t(0xc0 | channel), number};
++    if (send(cdb, midi, sizeof(midi))) return "multi-assignment-send-failed";
++    settle();
++    return scan(true);
++}
++
++/// @brief Check whether a proposed Multi/Part field write is allowed.
++/// @param target Valid Multi/Part selector.
++/// @param offset Field offset in the decoded block.
++/// @param size Field width in bytes.
++/// @param value Proposed decoded field bytes.
++/// @param routing Permit the experimental Multi FX and Part routing fields.
++/// @return True if the field, width and value are allowed.
++bool akaiMultiField(uint8_t target, uint8_t offset, size_t size, const uint8_t *value, bool routing = false)
++{
++    if (target == akaiMultiHeader)
++    {
++        if (offset == 3) return size == akaiNameBytes && akaiValidName(value);
++        // Raw indices, not the display's one-based values. 205 has crashed real hardware.
++        return routing && offset >= 0x10 && offset <= 0x13 && size == 1 && value[0] <= 204;
++    }
++    if (size != 1) return false;
++    switch (offset)
++    {
++        case 0x10: return value[0] <= 15 || value[0] == 255;
++        case 0x12: return value[0] <= 3;
++        case 0x13: case 0x14: return value[0] >= 21 && value[0] <= 127;
++        case 0x16: return routing && (value[0] <= 7 || value[0] == 255);
++        case 0x71: return routing && value[0] <= 4;
++        case 0x72: return routing && value[0] <= 99;
++        case 0x17: return value[0] <= 99;
++        // Signed two's-complement bytes: pan, transpose (semitones), fine tune (cents).
++        case 0x18: case 0x4b: case 0x73: return value[0] <= 50 || value[0] >= 206;
++        default: return false;
++    }
++}
++
++/// @brief Read a Multi/Part block or write and verify one allowlisted field.
++/// @param args Target selector; for writes, followed by the offset, original decoded block and new field bytes.
++/// @param write True for a guarded write, false for a read.
++/// @param[out] reply Buffer populated by the exchange callback with the raw SysEx reply.
++/// @param[out] size Length of the latest reply, in bytes.
++/// @param[out] error Diagnostic string on validation or verification failure; initialize to nullptr.
++/// @param exchange Callable taking a SysEx request and byte count and returning transport status;
++///                 it updates reply and size.
++/// @param connected Callable reporting whether the CDC client remains connected.
++/// @param settle Callable that waits for the write to settle before readback.
++/// @param routing Permit the experimental Multi FX and Part routing fields.
++/// @return Initial read transport status, or 0 (check error to distinguish success from failure).
++/// @note The original and updated blocks are compared except for the volatile Part last-note byte.
++template <typename Exchange, typename Connected, typename Settle>
++int akaiMultiAccess(const uint8_t *args, bool write, uint8_t *reply, size_t &size,
++                    const char *&error, Exchange exchange, Connected connected, Settle settle, bool routing = false)
++{
++    auto fail = [&error](const char *reason) { error = reason; return 0; };
++    const uint8_t target = args[0];
++    if (!akaiMultiTarget(target)) return fail("invalid-multi-target");
++    const size_t count = akaiMultiSize(target);
++    const uint8_t offset = write ? args[1] : 0;
++    const size_t fieldBytes = akaiMultiFieldSize(target, offset);
++    const uint8_t *before = write ? args + 2 : nullptr, *value = write ? before + count : nullptr;
++    if (write && !akaiMultiField(target, offset, fieldBytes, value, routing)) return fail("invalid-multi-field");
++    uint8_t request[13];
++    akaiMultiRequest(request, 0x41, target, 0, count);
++    request[12] = 0xf7;
++    uint8_t actual[akaiMultiPartBytes];
++    int status = exchange(request, sizeof(request));
++    if (status) return status;
++    if (!akaiMultiDecode(reply, size, target, actual)) return fail("invalid-multi-reply");
++    if (!write) return 0;
++    auto same = [&](bool updated) {
++        for (size_t i = 0; i < count; ++i)
++        {
++            if (target != akaiMultiHeader && i == 0x6d) continue;
++            const uint8_t expected = updated && i >= offset && i < offset + fieldBytes ? value[i - offset] : before[i];
++            if (actual[i] != expected) return false;
++        }
++        return true;
++    };
++    if (!same(false)) return fail("multi-header-changed");
++    if (!memcmp(actual + offset, value, fieldBytes)) return 0;
++    if (target != akaiMultiHeader && ((offset == 0x13 && value[0] > actual[0x14]) || (offset == 0x14 && value[0] < actual[0x13])))
++        return fail("invalid-multi-note-range");
++    uint8_t change[37];
++    akaiMultiRequest(change, 0x42, target, offset, fieldBytes);
++    for (size_t i = 0; i < fieldBytes; ++i)
++    {
++        change[12 + 2*i] = value[i] & 15;
++        change[13 + 2*i] = value[i] >> 4;
++    }
++    const size_t end = 12 + 2 * fieldBytes;
++    change[end] = 0xf7;
++    if (!connected()) return fail("disconnected");
++    constexpr uint8_t ack[] = {0xf0, 0x47, 0, 0x16, 0x48, 0, 0xf7};
++    if (exchange(change, end + 1) || size != sizeof(ack) || memcmp(reply, ack, size))
++        return fail("multi-write-not-acknowledged");
++    settle();
++    if (!connected() || exchange(request, sizeof(request)) || !akaiMultiDecode(reply, size, target, actual) || !same(true))
++        return fail("multi-write-readback-mismatch");
++    return 0;
++}
+\ No newline at end of file
+diff --git a/src/BlueSCSI_akai_name.h b/src/BlueSCSI_akai_name.h
+new file mode 100644
+index 0000000..8707456
+--- /dev/null
++++ b/src/BlueSCSI_akai_name.h
+@@ -0,0 +1,25 @@
++/// @file
++/// @brief AKAI SysEx name-field validation (not ASCII).
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++constexpr size_t akaiNameBytes = 12;   ///< Width of a Program, Sample or Multi name in bytes.
++constexpr uint8_t akaiNameSpace = 0x0a; ///< AKAI space (also used for padding).
++constexpr uint8_t akaiNameMaxCode = 40; ///< Last code in "0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ#+-.".
++
++/// @brief Validate all 12 codes in an AKAI name field.
++/// @param name Twelve AKAI codes (not a null-terminated string).
++/// @param allowBlank Accept an all-space field, for example an unassigned Keygroup zone.
++/// @return True if every code is in range and the field meets the blank-name policy.
++inline bool akaiValidName(const uint8_t *name, bool allowBlank = false)
++{
++    bool nonblank = false;
++    for (size_t i = 0; i < akaiNameBytes; ++i)
++    {
++        if (name[i] > akaiNameMaxCode) return false;
++        nonblank |= name[i] != akaiNameSpace;
++    }
++    return allowBlank || nonblank;
++}
+\ No newline at end of file
+diff --git a/src/BlueSCSI_akai_pcm.h b/src/BlueSCSI_akai_pcm.h
+new file mode 100644
+index 0000000..049fad2
+--- /dev/null
++++ b/src/BlueSCSI_akai_pcm.h
+@@ -0,0 +1,171 @@
++/// @file
++/// @brief PCM sample reads via the MIDI Sample Dump Standard (SDS).
++constexpr unsigned akaiPcmMaxFrames = 800; ///< Maximum PCM frames per CDC SDS read request.
++
++/// @brief Send a SysEx request or handshake to the sampler.
++/// @param data SysEx message to send.
++/// @param bytes Message length in bytes.
++/// @return SCSI command status (0 on success).
++int akaiPcmSend(const uint8_t *data, uint8_t bytes)
++{
++    const uint8_t send[6] = {0x0c, 0, 0, 0, bytes, 0};
++    return akaiCommand(send, nullptr, 0, data, bytes);
++}
++
++/// @brief Send SDS CANCEL using the current packet sequence, without deleting a Sample.
++int akaiSdsCancel(uint8_t sequence)
++{
++    const uint8_t message[6] = {0xf0, 0x7e, 0, 0x7d, sequence, 0xf7};
++    return akaiPcmSend(message, sizeof(message));
++}
++
++/// @brief Format the CDC reply to a recognized CANCEL command.
++size_t akaiCancelReply(char *response, size_t capacity, int sds, int disable)
++{
++    if (sds || disable)
++        return snprintf(response, capacity, "ERR cancel-cleanup; sds %d; disable %d\n", sds, disable);
++    return snprintf(response, capacity, "OK CANCELLED\n");
++}
++
++/// @brief Poll and collect an SDS message up to the SysEx terminator.
++/// @param[out] packet Buffer for up to 127 bytes of SysEx data.
++/// @param[out] bytes Number of bytes collected.
++/// @param cancelled Callback that returns true when cancellation is requested.
++/// @return 0 when terminated, -5 on cancellation, timeout, or disconnect, -6 on overflow, or a SCSI error status.
++template <typename Cancel>
++int akaiPcmMessage(uint8_t (&packet)[127], size_t &bytes, Cancel cancelled)
++{
++    const uint32_t start = platform_millis();
++    bytes = 0;
++    while (tud_cdc_connected() && uint32_t(platform_millis() - start) < 2000)
++    {
++        if (cancelled()) return -5;
++        platform_reset_watchdog();
++        uint8_t pending[3];
++        int status = akaiCommand(akaiPoll, pending, sizeof(pending));
++        if (status != 0) return status;
++        const size_t count = (size_t(pending[0]) << 16) | (size_t(pending[1]) << 8) | pending[2];
++        if (count)
++        {
++            if (count > sizeof(packet) - bytes) return -6;
++            const uint8_t read[6] = {0x0e, 0, pending[0], pending[1], pending[2], 0};
++            status = akaiCommand(read, packet + bytes, count);
++            if (status != 0) return status;
++            bytes += count;
++            if (packet[bytes - 1] == 0xf7) return 0;
++        }
++        platform_delay_ms_with_usb(2);
++    }
++    return -5;
++}
++
++/// @brief Read a bounded PCM range using RSPACK and validate the returned SDS packets.
++/// @param args Sample index, 32-bit frame offset and 16-bit frame count (both big-endian).
++/// @param[out] response Buffer for an OK line with hex-encoded little-endian PCM, or an ERR line.
++/// @param capacity Size of the response buffer in bytes.
++/// @return On success, the reply length including LF; on error, the snprintf result
++///         (the length before truncation, excluding the null terminator).
++/// @param cancel Callable that consumes a complete CDC CANCEL line if one is available.
++/// @note The only SDS messages sent back to the sampler are ACK and CANCEL.
++template <typename Cancel>
++size_t akaiPcmRead(const uint8_t (&args)[7], char *response, size_t capacity, Cancel cancel)
++{
++    const unsigned index = args[0];
++    const uint32_t offset = (uint32_t(args[1]) << 24) | (uint32_t(args[2]) << 16) |
++                            (uint32_t(args[3]) << 8) | args[4];
++    const unsigned frames = (unsigned(args[5]) << 8) | args[6];
++    if (!frames || frames > akaiPcmMaxFrames || offset >= 0xffffff || frames > 0xffffff - offset ||
++        capacity < 4 + 4 * frames)
++        return snprintf(response, capacity, "ERR invalid-pcm-range\n");
++
++    const char *stage = "enable";
++    int status = akaiCommand(akaiEnable);
++    if (status != 0) return snprintf(response, capacity, "ERR pcm-%s %d\n", stage, status);
++    bool requested = false;
++    bool hostCancelled = false;
++    auto cancelled = [&]() { return hostCancelled = cancel(); };
++    uint8_t sequence = 0;
++    auto transfer = [&]() -> int {
++        stage = "initial-poll";
++        uint8_t pending[3];
++        int status = akaiCommand(akaiPoll, pending, sizeof(pending));
++        if (status != 0) return status;
++        if (pending[0] || pending[1] || pending[2]) return -6;
++        uint8_t request[18] = {0xf0, 0x47, 0, 0x0c, 0x48, uint8_t(index & 127), uint8_t(index >> 7)};
++        for (unsigned i = 0; i < 4; ++i)
++        {
++            request[7 + i] = (offset >> (7 * i)) & 127;
++            request[11 + i] = (frames >> (7 * i)) & 127;
++        }
++        request[15] = 1; // No decimation.
++        request[17] = 0xf7;
++        stage = "request";
++        if (cancelled()) return -5;
++        requested = true;
++        status = akaiPcmSend(request, sizeof(request));
++        if (status != 0) return status;
++
++        const uint32_t start = platform_millis();
++        unsigned received = 0;
++        bool headerSeen = false;
++        while (received < frames)
++        {
++            stage = "packet";
++            if (uint32_t(platform_millis() - start) >= 15000) return -5;
++            uint8_t packet[127];
++            size_t bytes;
++            status = akaiPcmMessage(packet, bytes, cancelled);
++            if (status != 0) return status;
++            if (cancelled()) return -5; // Check again after DATA IN, before acknowledging the packet.
++            if (bytes < 6 || packet[0] != 0xf0 || packet[1] != 0x7e || packet[2] != 0) return -6;
++            for (size_t i = 1; i + 1 < bytes; ++i)
++                if (packet[i] >= 128) return -6;
++            const uint8_t ack[6] = {0xf0, 0x7e, 0, 0x7f, sequence, 0xf7};
++            if (packet[3] == 1 && bytes == 21 && !headerSeen && !received)
++            {
++                const unsigned count = packet[10] | (unsigned(packet[11]) << 7) | (unsigned(packet[12]) << 14);
++                if (packet[6] != 16 || count != frames) return -6;
++                headerSeen = true;
++            }
++            else
++            {
++                if (packet[3] != 2 || packet[4] != sequence || bytes != sizeof(packet)) return -6;
++                uint8_t checksum = 0;
++                for (size_t i = 1; i < 125; ++i) checksum ^= packet[i];
++                if (checksum != packet[125]) return -7;
++                constexpr char hex[] = "0123456789abcdef";
++                for (unsigned i = 0; i < 40 && received < frames; ++i, ++received)
++                {
++                    const uint8_t *word = packet + 5 + 3*i;
++                    const unsigned pcm = ((unsigned(word[0]) << 9) | (unsigned(word[1]) << 2) | (word[2] >> 5)) ^ 0x8000;
++                    char *out = response + 3 + 4*received;
++                    out[0] = hex[(pcm >> 4) & 15];
++                    out[1] = hex[pcm & 15];
++                    out[2] = hex[(pcm >> 12) & 15];
++                    out[3] = hex[(pcm >> 8) & 15];
++                }
++                sequence = (sequence + 1) & 127;
++            }
++            stage = "ack";
++            status = akaiPcmSend(ack, sizeof(ack));
++            if (status != 0) return status;
++        }
++        return 0;
++    };
++    status = transfer();
++    const int sds = status != 0 && requested ? akaiSdsCancel(sequence) : 0;
++    const int cleanup = akaiCommand(akaiDisable);
++    if (hostCancelled)
++    {
++        constexpr char stopped[] = "ERR transfer-cancelled\n";
++        constexpr size_t prefix = sizeof(stopped) - 1;
++        if (capacity <= prefix) return snprintf(response, capacity, "%s", stopped);
++        memcpy(response, stopped, prefix);
++        return prefix + akaiCancelReply(response + prefix, capacity - prefix, sds, cleanup);
++    }
++    if (status != 0 || cleanup != 0)
++        return snprintf(response, capacity, "ERR pcm-%s %d; disable %d\n", stage, status, cleanup);
++    memcpy(response, "OK ", 3);
++    response[3 + 4 * frames] = '\n';
++    return 4 + 4 * frames;
++}
+\ No newline at end of file
+diff --git a/src/BlueSCSI_akai_program_ops.h b/src/BlueSCSI_akai_program_ops.h
+new file mode 100644
+index 0000000..c0e7457
+--- /dev/null
++++ b/src/BlueSCSI_akai_program_ops.h
+@@ -0,0 +1,362 @@
++/// @file
++/// @brief Program and Keygroup header validation and lifecycle operations.
++#pragma once
++
++#include "BlueSCSI_akai_name.h"
++
++constexpr size_t akaiProgramNameSize = akaiNameBytes;
++constexpr size_t akaiProgramHeaderSize = 192;
++constexpr unsigned akaiProgramEditMaxIndex = 253; ///< Highest existing Program index; selectors 254 and 255 are reserved for creation.
++constexpr uint8_t akaiMaxKeygroups = 99;          ///< Maximum group count accepted by the guarded append and delete operations.
++constexpr uint8_t akaiProgramAck[] = {0xf0, 0x47, 0, 0x16, 0x48, 0, 0xf7};
++
++/// @brief Validate the selectors and header encoding for an existing Program or Keygroup write.
++/// @param body Two Program selector bytes, an additional selector for Keygroups,
++///             and 384 one-nibble bytes encoding the header, low nibble first.
++///             The caller checks the payload length.
++/// @param keygroup True to validate a Keygroup payload instead of a Program payload.
++/// @return True if the selectors, nibbles and header tag are accepted.
++bool akaiValidSettingsPayload(const uint8_t *body, bool keygroup)
++{
++    const size_t selectors = keygroup ? 3 : 2;
++    if (body[0] > 127 || body[1] > 1 || (body[0] | (unsigned(body[1]) << 7)) > akaiProgramEditMaxIndex ||
++        (keygroup && body[2] > 127)) return false;
++    for (size_t i = 0; i < 2 * akaiProgramHeaderSize; ++i)
++        if (body[selectors + i] > 15) return false;
++    return body[selectors] == (keygroup ? 2 : 1) && body[selectors + 1] == 0;
++}
++
++/// @brief Validate and decode a Program or Keygroup header response.
++/// @param reply Full SysEx reply.
++/// @param size Reply length in bytes.
++/// @param index Expected Program index.
++/// @param keygroup Expected Keygroup index, or a negative value for a Program header.
++/// @param[out] header Buffer for the 192 decoded bytes.
++/// @return True if the reply framing, identity and decoded header are valid.
++bool akaiSettingsHeader(const uint8_t *reply, size_t size, unsigned index, int keygroup, uint8_t *header)
++{
++    const bool kg = keygroup >= 0;
++    const size_t offset = kg ? 8 : 7;
++    const uint8_t prefix[] = {0xf0, 0x47, 0, uint8_t(kg ? 0x09 : 0x07), 0x48};
++    if (size != offset + 2 * akaiProgramHeaderSize + 1 || memcmp(reply, prefix, sizeof(prefix)) ||
++        reply[size - 1] != 0xf7 ||
++        reply[5] != (index & 15) || reply[6] != (index >> 4) ||
++        (kg && reply[7] != keygroup)) return false;
++    for (size_t i = 0; i < akaiProgramHeaderSize; ++i)
++    {
++        const uint8_t lo = reply[offset + 2*i], hi = reply[offset + 2*i + 1];
++        if (lo > 15 || hi > 15) return false;
++        header[i] = lo | (hi << 4);
++    }
++    return header[0] == (kg ? 2 : 1) && (kg || header[42] <= 128);
++}
++
++/// @brief Read live headers and reject settings writes that would change protected fields.
++/// @param body Proposed payload previously validated by akaiValidSettingsPayload().
++/// @param keygroup True for a Keygroup write, false for a Program write.
++/// @param[out] reply Buffer populated by the exchange callback.
++/// @param[out] size Length of the latest reply, in bytes.
++/// @param[out] error Diagnostic string if the write is rejected; initialize to nullptr.
++/// @param exchange Callable taking a SysEx request and byte count and returning transport status;
++///                 it updates reply and size.
++/// @return Transport status, or 0 (check error to see whether the write is allowed).
++/// @note This guard only issues reads; the caller performs the write.
++template <typename Exchange>
++int akaiGuardSettingsWrite(const uint8_t *body, bool keygroup, uint8_t *reply, size_t &size,
++                           const char *&error, Exchange exchange)
++{
++    const unsigned index = body[0] | (unsigned(body[1]) << 7);
++    const uint8_t readProgram[] = {0xf0, 0x47, 0, 0x06, 0x48, body[0], body[1], 0xf7};
++    int status = exchange(readProgram, sizeof(readProgram));
++    if (status != 0) return status;
++    uint8_t current[akaiProgramHeaderSize];
++    if (!akaiSettingsHeader(reply, size, index, -1, current))
++    {
++        error = "invalid-current-program-header";
++        return 0;
++    }
++    if (keygroup)
++    {
++        if (body[2] >= current[42])
++        {
++            error = "keygroup-out-of-range";
++            return 0;
++        }
++        const uint8_t readKeygroup[] = {0xf0, 0x47, 0, 0x08, 0x48, body[0], body[1], body[2], 0xf7};
++        status = exchange(readKeygroup, sizeof(readKeygroup));
++        if (status != 0) return status;
++        if (!akaiSettingsHeader(reply, size, index, body[2], current))
++        {
++            error = "invalid-current-keygroup-header";
++            return 0;
++        }
++    }
++    const uint8_t *nibbles = body + (keygroup ? 3 : 2);
++    auto byte = [nibbles](size_t i) { return nibbles[2*i] | (nibbles[2*i + 1] << 4); };
++    if (byte(1) != current[1] || byte(2) != current[2]) error = "keygroup-link-change";
++    else if (keygroup)
++    {
++        for (size_t offset = 34; offset < 130; offset += 24)
++        {
++            uint8_t name[akaiNameBytes];
++            for (size_t i = 0; i < sizeof(name); ++i) name[i] = byte(offset + i);
++            if (memcmp(name, current + offset, sizeof(name)) && !akaiValidName(name, true))
++            {
++                error = "invalid-keygroup-sample-name";
++                break;
++            }
++        }
++    }
++    else
++    {
++        if (byte(42) != current[42]) error = "keygroup-count-change";
++        for (size_t i = 3; !error && i < 3 + akaiProgramNameSize; ++i)
++            if (byte(i) != current[i]) error = "program-name-change";
++    }
++    return 0;
++}
++
++/// @brief Validate a complete RPLIST reply before acting on a volatile Program index.
++/// @param reply Full SysEx reply.
++/// @param size Reply length in bytes.
++/// @param wanted New 12-code name to check for a collision, or nullptr.
++/// @param current Expected 12-code name that must occur uniquely at index, or nullptr.
++/// @param index Expected zero-based RAM index when current is supplied.
++/// @param deleting True to reject deletion of the last Program.
++/// @return nullptr if the operation passes the list checks; otherwise a diagnostic string.
++const char *akaiCheckProgramList(const uint8_t *reply, size_t size, const uint8_t *wanted,
++                                 const uint8_t *current, unsigned index, bool deleting)
++{
++    constexpr uint8_t prefix[] = {0xf0, 0x47, 0, 0x03, 0x48};
++    if (size < 8 || memcmp(reply, prefix, sizeof(prefix)) != 0 || reply[size - 1] != 0xf7 ||
++        reply[5] > 127 || reply[6] > 127) return "invalid-program-list";
++    const unsigned count = reply[5] | (unsigned(reply[6]) << 7);
++    if (size != 8 + count * akaiProgramNameSize) return "invalid-program-list";
++
++    unsigned matches = 0;
++    bool target = false, collision = false;
++    for (unsigned i = 0; i < count; ++i)
++    {
++        const uint8_t *name = reply + 7 + i * akaiProgramNameSize;
++        if (!akaiValidName(name, true)) return "invalid-program-list";
++        if (current && memcmp(name, current, akaiProgramNameSize) == 0)
++        {
++            ++matches;
++            target |= i == index;
++        }
++        if (wanted && memcmp(name, wanted, akaiProgramNameSize) == 0) collision = true;
++    }
++    if (current && (!target || matches != 1)) return "program-identity-mismatch";
++    if (deleting && count == 1) return "last-program";
++    if (collision) return "program-name-exists";
++    if (!current && wanted && count >= 254) return "program-create-index-limit";
++    return nullptr;
++}
++
++/// @brief Encode the body for a Program rename (PHEADER) or deletion (DELP).
++/// @param[out] body Buffer for 31 bytes for rename or 2 bytes for deletion.
++/// @param index Program RAM index.
++/// @param newName New 12-code name, or nullptr for deletion.
++/// @return Number of bytes written to body.
++size_t akaiProgramEditPayload(uint8_t *body, uint8_t index, const uint8_t *newName)
++{
++    body[0] = index & 127;
++    body[1] = index >> 7;
++    if (!newName) return 2; // DELP: index only.
++
++    // PHEADER: selector 0, offset PRNAME (3), count 12, low nibble first.
++    body[2] = 0;
++    body[3] = 3;
++    body[4] = 0;
++    body[5] = akaiProgramNameSize;
++    body[6] = 0;
++    for (size_t i = 0; i < akaiProgramNameSize; ++i)
++    {
++        body[7 + 2*i] = newName[i] & 15;
++        body[8 + 2*i] = newName[i] >> 4;
++    }
++    return 7 + 2 * akaiProgramNameSize;
++}
++
++/// @brief Reset sample assignments and velocity bounds in all four Keygroup zones.
++/// @param[in,out] header Decoded 192-byte Keygroup header.
++void akaiBlankKeygroup(uint8_t *header)
++{
++    for (unsigned zone = 0; zone < 4; ++zone)
++    {
++        uint8_t *slot = header + 34 + zone * 24;
++        memset(slot, akaiNameSpace, akaiProgramNameSize);
++        slot[12] = 0;
++        slot[13] = zone == 0 ? 127 : 0;
++        slot[20] = slot[21] = 0;
++        slot[22] = slot[23] = 0xff;
++    }
++}
++
++/// @brief Append a blank Keygroup and verify the resulting chain and empty zones.
++/// @param identity Program index, expected group count and 12-code Program name.
++/// @param[out] reply Buffer populated by exchange; contains the ACK on success.
++/// @param[out] size Length of the latest reply, in bytes.
++/// @param[out] error Diagnostic string on validation or verification failure; initialize to nullptr.
++/// @param exchange Callable taking a SysEx request and byte count and returning transport status;
++///                 it updates reply and size.
++/// @param connected Callable reporting whether the CDC client remains connected.
++/// @return Transport status for initial queries, or 0 (check error to distinguish success from failure).
++/// @note The old tail supplies the terminator; the sampler must allocate and link the new block.
++template <typename Exchange, typename Connected>
++int akaiAppendKeygroup(const uint8_t *identity, uint8_t *reply, size_t &size,
++                       const char *&error, Exchange exchange, Connected connected)
++{
++    const unsigned index = identity[0], groups = identity[1];
++    const uint8_t *name = identity + 2;
++    auto fail = [&error](const char *reason) { error = reason; return 0; };
++    if (index > akaiProgramEditMaxIndex || groups == 0 || groups >= akaiMaxKeygroups ||
++        !akaiValidName(name)) return fail("invalid-keygroup-add-identity");
++
++    const uint8_t list[] = {0xf0, 0x47, 0, 0x02, 0x48, 0xf7};
++    const uint8_t stat[] = {0xf0, 0x47, 0, 0x00, 0x48, 0xf7};
++    const uint8_t lo = index & 127, hi = index >> 7;
++    const uint8_t readProgram[] = {0xf0, 0x47, 0, 0x06, 0x48, lo, hi, 0xf7};
++    uint8_t readGroup[] = {0xf0, 0x47, 0, 0x08, 0x48, lo, hi, uint8_t(groups - 1), 0xf7};
++    int status = exchange(list, sizeof(list));
++    if (status) return status;
++    error = akaiCheckProgramList(reply, size, nullptr, name, index, false);
++    if (error) return 0;
++    status = exchange(stat, sizeof(stat));
++    if (status) return status;
++    constexpr uint8_t statPrefix[] = {0xf0, 0x47, 0, 0x01, 0x48};
++    if (size != 21 || memcmp(reply, statPrefix, sizeof(statPrefix)) || reply[20] != 0xf7)
++        return fail("invalid-keygroup-add-status");
++    for (unsigned i = 5; i < 20; ++i)
++        if (reply[i] > 127) return fail("invalid-keygroup-add-status");
++    const unsigned total = reply[7] | (unsigned(reply[8]) << 7);
++    const unsigned free = reply[9] | (unsigned(reply[10]) << 7);
++    if (free > total || !total) return fail("invalid-keygroup-add-status");
++    if (!free) return fail("no-free-header-blocks");
++
++    uint8_t program[akaiProgramHeaderSize], tail[akaiProgramHeaderSize], current[akaiProgramHeaderSize];
++    status = exchange(readProgram, sizeof(readProgram));
++    if (status) return status;
++    if (!akaiSettingsHeader(reply, size, index, -1, program) || memcmp(program + 3, name, akaiProgramNameSize) ||
++        program[42] != groups) return fail("keygroup-add-program-changed");
++    status = exchange(readGroup, sizeof(readGroup));
++    if (status) return status;
++    if (!akaiSettingsHeader(reply, size, index, groups - 1, tail)) return fail("invalid-keygroup-add-tail");
++
++    uint8_t write[9 + 2 * akaiProgramHeaderSize] = {0xf0, 0x47, 0, 0x09, 0x48, lo, hi, uint8_t(groups)};
++    auto sendHeader = [&](const uint8_t *header, size_t offset) {
++        for (size_t i = 0; i < akaiProgramHeaderSize; ++i)
++        {
++            write[offset + 2*i] = header[i] & 15;
++            write[offset + 2*i + 1] = header[i] >> 4;
++        }
++        const size_t end = offset + 2 * akaiProgramHeaderSize;
++        write[end] = 0xf7;
++        return exchange(write, end + 1);
++    };
++    auto ack = [&]() { return size == sizeof(akaiProgramAck) && !memcmp(reply, akaiProgramAck, size); };
++    if (!connected()) return fail("disconnected");
++    memcpy(current, tail, sizeof(current));
++    akaiBlankKeygroup(current);
++    if (sendHeader(current, 8) || !ack()) return fail("keygroup-add-kdata-unverified");
++
++    if (exchange(readGroup, sizeof(readGroup)) || !akaiSettingsHeader(reply, size, index, groups - 1, current) ||
++        memcmp(current + 3, tail + 3, sizeof(tail) - 3) || !memcmp(current + 1, tail + 1, 2) ||
++        !memcmp(current + 1, program + 1, 2)) return fail("keygroup-add-link-unverified");
++    const uint8_t newLink[] = {current[1], current[2]};
++
++    auto sameProgram = [&]() {
++        return akaiSettingsHeader(reply, size, index, -1, current) && !memcmp(current, program, 42) &&
++               !memcmp(current + 44, program + 44, sizeof(program) - 44);
++    };
++    if (exchange(readProgram, sizeof(readProgram)) || !sameProgram() ||
++        (current[42] != groups && current[42] != groups + 1)) return fail("keygroup-add-program-unverified");
++    // Some models may already update GROUPS on KDATA. Only write PDATA if needed.
++    if (current[42] == groups)
++    {
++        if (!connected()) return fail("keygroup-add-interrupted");
++        current[42] = groups + 1;
++        write[3] = 0x07;
++        if (sendHeader(current, 7) || !ack()) return fail("keygroup-add-pdata-unverified");
++        if (exchange(readProgram, sizeof(readProgram)) || !sameProgram() || current[42] != groups + 1)
++            return fail("keygroup-add-count-unverified");
++        if (exchange(readGroup, sizeof(readGroup)) || !akaiSettingsHeader(reply, size, index, groups - 1, current) ||
++            memcmp(current + 1, newLink, sizeof(newLink)) || memcmp(current + 3, tail + 3, sizeof(tail) - 3))
++            return fail("keygroup-add-link-unverified");
++    }
++    readGroup[7] = groups;
++    if (exchange(readGroup, sizeof(readGroup)) || !akaiSettingsHeader(reply, size, index, groups, current) ||
++        memcmp(current + 1, tail + 1, 2)) return fail("keygroup-add-new-tail-unverified");
++    for (unsigned zone = 0; zone < 4; ++zone)
++        for (unsigned ch = 0; ch < akaiProgramNameSize; ++ch)
++            if (current[34 + zone * 24 + ch] != akaiNameSpace) return fail("keygroup-add-zone-not-empty");
++    size = sizeof(akaiProgramAck);
++    memcpy(reply, akaiProgramAck, size);
++    return 0;
++}
++
++/// @brief Delete an identified Keygroup and verify the Program count and surviving links.
++/// @param identity Program index, expected group count, Keygroup index, two link-address bytes,
++///                 and the 12-code Program name.
++/// @param[out] reply Buffer populated by exchange; contains the ACK on success.
++/// @param[out] size Length of the latest reply, in bytes.
++/// @param[out] error Diagnostic string on validation or verification failure; initialize to nullptr.
++/// @param exchange Callable taking a SysEx request and byte count and returning transport status;
++///                 it updates reply and size.
++/// @param connected Callable reporting whether the CDC client remains connected.
++/// @return Transport status for initial queries, or 0 (check error to distinguish success from failure).
++/// @note This requires 192-byte headers and does not repair the count or links if deletion is unverified.
++template <typename Exchange, typename Connected>
++int akaiDeleteKeygroup(const uint8_t *identity, uint8_t *reply, size_t &size,
++                       const char *&error, Exchange exchange, Connected connected)
++{
++    const unsigned index = identity[0], groups = identity[1], group = identity[2];
++    const uint8_t *address = identity + 3, *name = identity + 5;
++    auto fail = [&error](const char *reason) { error = reason; return 0; };
++    if (index > akaiProgramEditMaxIndex || groups < 2 || groups > akaiMaxKeygroups || group >= groups ||
++        !akaiValidName(name)) return fail("invalid-keygroup-delete-identity");
++
++    const uint8_t list[] = {0xf0, 0x47, 0, 0x02, 0x48, 0xf7};
++    const uint8_t lo = index & 127, hi = index >> 7;
++    const uint8_t readProgram[] = {0xf0, 0x47, 0, 0x06, 0x48, lo, hi, 0xf7};
++    uint8_t readGroup[] = {0xf0, 0x47, 0, 0x08, 0x48, lo, hi, 0, 0xf7};
++    auto read = [&](unsigned selector, uint8_t *header) {
++        readGroup[7] = selector;
++        return exchange(readGroup, sizeof(readGroup)) == 0 && akaiSettingsHeader(reply, size, index, selector, header);
++    };
++    int status = exchange(list, sizeof(list));
++    if (status) return status;
++    error = akaiCheckProgramList(reply, size, nullptr, name, index, false);
++    if (error) return 0;
++    status = exchange(readProgram, sizeof(readProgram));
++    if (status) return status;
++    uint8_t program[akaiProgramHeaderSize], previous[akaiProgramHeaderSize], current[akaiProgramHeaderSize];
++    if (!akaiSettingsHeader(reply, size, index, -1, program) || memcmp(program + 3, name, akaiProgramNameSize) ||
++        program[42] != groups) return fail("keygroup-delete-program-changed");
++    if (group && !read(group - 1, previous)) return fail("invalid-keygroup-delete-predecessor");
++    if (memcmp(address, (group ? previous : program) + 1, 2)) return fail("keygroup-delete-address-changed");
++    if (!read(group, current)) return fail("invalid-keygroup-delete-target");
++    const uint8_t next[] = {current[1], current[2]};
++    if (!memcmp(next, address, 2) || (group && !memcmp(next, program + 1, 2)))
++        return fail("invalid-keygroup-delete-link");
++    uint8_t successor[akaiProgramHeaderSize];
++    const bool hasSuccessor = group < groups - 1;
++    if (hasSuccessor && !read(group + 1, successor)) return fail("invalid-keygroup-delete-successor");
++
++    const uint8_t del[] = {0xf0, 0x47, 0, 0x13, 0x48, lo, hi, uint8_t(group), 0xf7};
++    if (!connected()) return fail("disconnected");
++    if (exchange(del, sizeof(del)) || size != sizeof(akaiProgramAck) || memcmp(reply, akaiProgramAck, size))
++        return fail("keygroup-delete-delk-unverified");
++    if (exchange(readProgram, sizeof(readProgram)) || !akaiSettingsHeader(reply, size, index, -1, current) ||
++        current[42] != groups - 1 || memcmp(current + 1, group ? program + 1 : next, 2) ||
++        memcmp(current + 3, program + 3, 39) || memcmp(current + 44, program + 44, sizeof(program) - 44))
++        return fail("keygroup-delete-program-unverified");
++    if (group && (!read(group - 1, current) || memcmp(current + 1, next, 2) ||
++                  memcmp(current + 3, previous + 3, sizeof(previous) - 3)))
++        return fail("keygroup-delete-link-unverified");
++    if (hasSuccessor && (!read(group, current) || memcmp(current, successor, sizeof(successor))))
++        return fail("keygroup-delete-successor-unverified");
++    size = sizeof(akaiProgramAck);
++    memcpy(reply, akaiProgramAck, size);
++    return 0;
++}
+\ No newline at end of file
+diff --git a/src/BlueSCSI_akai_sample_edit.h b/src/BlueSCSI_akai_sample_edit.h
+new file mode 100644
+index 0000000..ac09466
+--- /dev/null
++++ b/src/BlueSCSI_akai_sample_edit.h
+@@ -0,0 +1,288 @@
++/// @file
++/// @brief Validation, request encoding and readback for guarded Sample header edits.
++#pragma once
++
++#include "BlueSCSI_akai_name.h"
++
++constexpr size_t akaiSampleHeaderBytes = 192; ///< Decoded Sample header size in bytes.
++constexpr size_t akaiSampleLoopOffset = 38;   ///< Byte offset of the first loop record in the decoded header.
++constexpr size_t akaiSampleLoopBytes = 48;    ///< Combined width in bytes of the first four loop records.
++
++/// @brief Decode a little-endian 16-bit Sample header field.
++/// @param p Pointer to two readable bytes.
++/// @return Unsigned decoded value.
++unsigned akaiSampleLe16(const uint8_t *p)
++{
++    return unsigned(p[0]) | (unsigned(p[1]) << 8);
++}
++
++/// @brief Decode a little-endian 32-bit Sample header field.
++/// @param p Pointer to four readable bytes.
++/// @return Unsigned decoded value.
++uint32_t akaiSampleLe32(const uint8_t *p)
++{
++    return akaiSampleLe16(p) | (uint32_t(akaiSampleLe16(p + 2)) << 16);
++}
++
++/// @brief Validate and decode a Sample header SysEx reply.
++/// @param reply Full SysEx reply.
++/// @param bytes Reply length in bytes.
++/// @param index Expected Sample RAM index.
++/// @param[out] header Buffer for the 192 decoded bytes.
++/// @return True if framing, Sample index, nibble encoding and header tag are valid.
++bool akaiSampleDecodeHeader(const uint8_t *reply, size_t bytes, uint8_t index, uint8_t *header)
++{
++    constexpr uint8_t prefix[] = {0xf0, 0x47, 0, 0x0b, 0x48};
++    if (bytes != 8 + 2 * akaiSampleHeaderBytes || memcmp(reply, prefix, sizeof(prefix)) || reply[bytes - 1] != 0xf7)
++        return false;
++    if (!((reply[5] == (index & 15) && reply[6] == (index >> 4)) ||
++          (reply[5] == (index & 127) && reply[6] == (index >> 7)))) return false;
++    for (size_t i = 0; i < akaiSampleHeaderBytes; ++i)
++    {
++        const uint8_t lo = reply[7 + 2*i], hi = reply[8 + 2*i];
++        if (lo > 15 || hi > 15) return false;
++        header[i] = lo | (hi << 4);
++    }
++    return header[0] == 3 || (header[0] == 0x83 && header[15] == 0x80);
++}
++
++/// @brief A contiguous field in a decoded Sample header used for partial writes.
++struct AkaiSampleField
++{
++    uint8_t offset; ///< Zero-based byte offset in the decoded header.
++    uint8_t size;   ///< Field width in decoded bytes, before SysEx nibble encoding.
++};
++
++/// @brief Fields allowed in a guarded Sample settings edit.
++/// @details The loop records form one contiguous write so the loop position,
++///          32.16 length and dwell can change together.
++constexpr AkaiSampleField akaiSampleFields[] = {{1, 1}, {2, 1}, {20, 2}, {138, 2}, {140, 1},
++                                              {akaiSampleLoopOffset, akaiSampleLoopBytes}, {19, 1}};
++constexpr uint8_t akaiSampleEditAck[] = {0xf0, 0x47, 0, 0x16, 0x48, 0, 0xf7};
++constexpr size_t akaiSampleNameOffset = 3, akaiSampleNameBytes = akaiNameBytes;
++
++/// @brief Check header compatibility and name syntax for renaming an unpaired Sample.
++/// @param before Original decoded 192-byte Sample header.
++/// @param name Proposed name as 12 AKAI character codes.
++/// @return nullptr if valid; otherwise a diagnostic string.
++const char *akaiValidateSampleRename(const uint8_t *before, const uint8_t *name)
++{
++    if (before[0] != 3 || before[15] != 0x80) return "unsupported-sample-header";
++    const unsigned pair = akaiSampleLe16(before + 136);
++    if (pair && pair != 0xffff) return "sample-stereo-pair";
++    const uint8_t *old = before + akaiSampleNameOffset;
++    if (!akaiValidName(old) || !akaiValidName(name) || !memcmp(old, name, akaiSampleNameBytes)) return "invalid-sample-rename-name";
++    return nullptr;
++}
++
++/// @brief Check that a Sample edit changes only supported settings to valid values.
++/// @param before Original decoded 192-byte Sample header.
++/// @param after Proposed decoded header of the same size.
++/// @return nullptr if valid; otherwise a diagnostic string.
++const char *akaiValidateSampleEdit(const uint8_t *before, const uint8_t *after)
++{
++    if (before[0] != 3 || before[15] != 0x80)
++        return "unsupported-sample-header";
++    const unsigned pair = akaiSampleLe16(before + 136);
++    if (pair && pair != 0xffff) return "sample-stereo-pair";
++    bool changed = false;
++    for (size_t i = 0; i < akaiSampleHeaderBytes; ++i)
++    {
++        if (before[i] == after[i]) continue;
++        changed = true;
++        bool writable = false;
++        for (auto field : akaiSampleFields)
++            writable |= i >= field.offset && i < unsigned(field.offset) + field.size;
++        if (!writable) return "protected-sample-field";
++    }
++    if (!changed) return "sample-edit-no-change";
++    const unsigned tune = akaiSampleLe16(after + 20);
++    if ((before[1] != after[1] && after[1] > 1) || (before[2] != after[2] && (after[2] < 21 || after[2] > 127)) ||
++        (memcmp(before + 20, after + 20, 2) && tune > 12800 && tune < 65536 - 12800) ||
++        (memcmp(before + 138, after + 138, 2) && !akaiSampleLe16(after + 138)) ||
++        (before[140] != after[140] && after[140] > 50 && after[140] < 206)) return "invalid-sample-setting";
++
++    if (before[19] == after[19] && !memcmp(before + akaiSampleLoopOffset, after + akaiSampleLoopOffset, akaiSampleLoopBytes))
++        return nullptr;
++    const uint32_t first = akaiSampleLe32(after + 30), last = akaiSampleLe32(after + 34);
++    if (after[19] > 3 || first > last || last >= akaiSampleLe32(after + 26)) return "invalid-sample-play-range";
++    bool active = false;
++    for (size_t i = akaiSampleLoopOffset; i < akaiSampleLoopOffset + akaiSampleLoopBytes; i += 12)
++    {
++        const unsigned dwell = akaiSampleLe16(after + i + 10);
++        if (!dwell) continue; // An OFF slot may retain markers from the front panel.
++        active = true;
++        const uint32_t at = akaiSampleLe32(after + i), frames = akaiSampleLe32(after + i + 6);
++        const unsigned fraction = akaiSampleLe16(after + i + 4);
++        if (dwell > 9999 || at < first || at > last || (!frames && !fraction) ||
++            frames > at - first || (frames == at - first && fraction)) return "invalid-sample-loop";
++    }
++    return after[19] < 2 && !active ? "sample-loop-mode-without-loop" : nullptr;
++}
++
++/// @brief Build an SHEADER partial-write SysEx request for a contiguous field.
++/// @param[out] request Buffer for 13 plus twice field.size bytes.
++/// @param index Sample RAM index.
++/// @param field Offset and width of the field within header.
++/// @param header Decoded header containing the replacement bytes.
++/// @return Number of bytes written, including the SysEx terminator.
++size_t akaiSampleFieldRequest(uint8_t *request, uint8_t index, AkaiSampleField field, const uint8_t *header)
++{
++    const uint8_t prefix[] = {0xf0, 0x47, 0, 0x2c, 0x48, uint8_t(index & 127), uint8_t(index >> 7), 0,
++                              uint8_t(field.offset & 127), uint8_t(field.offset >> 7), field.size, 0};
++    memcpy(request, prefix, sizeof(prefix));
++    size_t n = sizeof(prefix);
++    for (size_t i = field.offset; i < unsigned(field.offset) + field.size; ++i)
++    {
++        request[n++] = header[i] & 15;
++        request[n++] = header[i] >> 4;
++    }
++    request[n++] = 0xf7;
++    return n;
++}
++
++/// @brief Compare Sample readback with the requested header, allowing known loop normalization.
++/// @param before Original decoded 192-byte header, used to detect a loop edit.
++/// @param target Requested decoded header of the same size.
++/// @param actual Decoded header read back from the sampler.
++/// @return True if all bytes match except the permitted sampler-managed loop fields.
++bool akaiVerifySampleEdit(const uint8_t *before, const uint8_t *target, const uint8_t *actual)
++{
++    const bool loopEdit = before[19] != target[19] ||
++        memcmp(before + akaiSampleLoopOffset, target + akaiSampleLoopOffset, akaiSampleLoopBytes);
++    for (size_t i = 0; i < akaiSampleHeaderBytes; ++i)
++    {
++        if (loopEdit && i >= 16 && i <= 18) continue;
++        // CD3000XL OS 1.52 recomputes AT for inactive slots 5–8 after
++        // editing the first four. Do not mask length, fraction or dwell.
++        constexpr size_t unusedStart = akaiSampleLoopOffset + akaiSampleLoopBytes;
++        if (loopEdit && i >= unusedStart && i < 134 && (i - unusedStart) % 12 < 4)
++        {
++            const size_t slot = i - (i - unusedStart) % 12;
++            if (!akaiSampleLe16(target + slot + 10) && !akaiSampleLe16(actual + slot + 10)) continue;
++        }
++        if (target[i] != actual[i]) return false;
++    }
++    return true;
++}
++
++/// @brief Verify the original Sample header, apply changed fields and check readback.
++/// @param index Sample RAM index.
++/// @param before Expected original decoded 192-byte header.
++/// @param target Proposed decoded header already checked by akaiValidateSampleEdit().
++/// @param[out] reply Buffer populated by the exchange callback.
++/// @param[out] size Length of the latest reply, in bytes.
++/// @param[out] error Diagnostic string on validation or verification failure; initialize to nullptr.
++/// @param exchange Callable taking a SysEx request and byte count and returning transport status;
++///                 it updates reply and size.
++/// @param connected Callable reporting whether the CDC client remains connected.
++/// @return Transport status, or 0 (check error to distinguish success from failure).
++/// @note Writes are sequential. A failure does not roll back fields already written.
++template <typename Exchange, typename Connected>
++int akaiApplySampleEdit(uint8_t index, const uint8_t *before, const uint8_t *target,
++                        uint8_t *reply, size_t &size, const char *&error, Exchange exchange, Connected connected)
++{
++    const uint8_t read[] = {0xf0, 0x47, 0, 0x0a, 0x48, uint8_t(index & 127), uint8_t(index >> 7), 0xf7};
++    uint8_t actual[akaiSampleHeaderBytes];
++    int status = exchange(read, sizeof(read));
++    if (status) return status;
++    if (!akaiSampleDecodeHeader(reply, size, index, actual) || memcmp(before, actual, sizeof(actual)))
++    {
++        error = "sample-header-changed";
++        return 0;
++    }
++
++    uint8_t request[13 + 2 * akaiSampleLoopBytes];
++    auto write = [&](AkaiSampleField field) -> int {
++        if (!memcmp(before + field.offset, target + field.offset, field.size)) return 0;
++        if (!connected()) { error = "sample-edit-disconnected"; return 0; }
++        const size_t bytes = akaiSampleFieldRequest(request, index, field, target);
++        const int result = exchange(request, bytes);
++        if (!result && (size != sizeof(akaiSampleEditAck) || memcmp(reply, akaiSampleEditAck, size)))
++            error = "sample-edit-not-acknowledged";
++        return result;
++    };
++    // When disabling looping, do so before clearing the final active slot.
++    if (target[19] >= 2) status = write({19, 1});
++    for (auto field : akaiSampleFields)
++    {
++        if (status || error) break;
++        if (field.offset != 19 || target[19] < 2) status = write(field);
++    }
++    if (status || error) return status;
++    if (!connected()) { error = "sample-edit-disconnected"; return 0; }
++    status = exchange(read, sizeof(read));
++    if (status) return status;
++    if (!akaiSampleDecodeHeader(reply, size, index, actual) || !akaiVerifySampleEdit(before, target, actual))
++        error = "sample-edit-readback-mismatch";
++    return 0;
++}
++
++/// @brief Rename a Sample and verify its identity and header after the list may have reordered.
++/// @param index Expected original Sample RAM index.
++/// @param before Expected original decoded 192-byte header.
++/// @param name New name as 12 AKAI character codes.
++/// @param[out] reply Buffer populated by exchange; contains the ACK on success.
++/// @param[out] size Length of the latest reply, in bytes.
++/// @param[out] error Diagnostic string on validation or verification failure; initialize to nullptr.
++/// @param exchange Callable taking a SysEx request and byte count and returning transport status;
++///                 it updates reply and size.
++/// @param connected Callable reporting whether the CDC client remains connected.
++/// @return Transport status for initial queries, or 0 (check error to distinguish success from failure).
++template <typename Exchange, typename Connected>
++int akaiRenameSample(uint8_t index, const uint8_t *before, const uint8_t *name,
++                     uint8_t *reply, size_t &size, const char *&error, Exchange exchange, Connected connected)
++{
++    auto fail = [&error](const char *reason) { error = reason; return 0; };
++    if (const char *invalid = akaiValidateSampleRename(before, name)) return fail(invalid);
++    const uint8_t list[] = {0xf0, 0x47, 0, 0x04, 0x48, 0xf7};
++    const uint8_t *old = before + akaiSampleNameOffset;
++    unsigned count = 0, oldMatches = 0, newMatches = 0, oldIndex = 0, newIndex = 0;
++    auto scan = [&]() {
++        constexpr uint8_t prefix[] = {0xf0, 0x47, 0, 0x05, 0x48};
++        if (size < 8 || memcmp(reply, prefix, sizeof(prefix)) || reply[size - 1] != 0xf7 ||
++            reply[5] > 127 || reply[6] > 127) return false;
++        count = reply[5] | (unsigned(reply[6]) << 7);
++        if (size != 8 + count * akaiSampleNameBytes) return false;
++        oldMatches = newMatches = 0;
++        for (unsigned i = 0; i < count; ++i)
++        {
++            const uint8_t *entry = reply + 7 + i * akaiSampleNameBytes;
++            if (!akaiValidName(entry, true)) return false;
++            if (!memcmp(entry, old, akaiSampleNameBytes)) { ++oldMatches; oldIndex = i; }
++            if (!memcmp(entry, name, akaiSampleNameBytes)) { ++newMatches; newIndex = i; }
++        }
++        return true;
++    };
++    auto read = [&](uint8_t slot) {
++        const uint8_t request[] = {0xf0, 0x47, 0, 0x0a, 0x48, uint8_t(slot & 127), uint8_t(slot >> 7), 0xf7};
++        return exchange(request, sizeof(request));
++    };
++    int status = exchange(list, sizeof(list));
++    if (status) return status;
++    if (!scan()) return fail("invalid-sample-list");
++    if (oldMatches != 1 || oldIndex != index) return fail("sample-identity-mismatch");
++    if (newMatches) return fail("sample-name-exists");
++    const unsigned originalCount = count;
++
++    uint8_t actual[akaiSampleHeaderBytes];
++    status = read(index);
++    if (status) return status;
++    if (!akaiSampleDecodeHeader(reply, size, index, actual) || memcmp(before, actual, sizeof(actual)))
++        return fail("sample-header-changed");
++    memcpy(actual + akaiSampleNameOffset, name, akaiSampleNameBytes);
++    uint8_t request[13 + 2 * akaiSampleNameBytes];
++    const size_t bytes = akaiSampleFieldRequest(request, index, {akaiSampleNameOffset, akaiSampleNameBytes}, actual);
++    if (!connected()) return fail("sample-rename-disconnected");
++    if (exchange(request, bytes) || size != sizeof(akaiSampleEditAck) || memcmp(reply, akaiSampleEditAck, size))
++        return fail("sample-rename-not-acknowledged");
++    if (exchange(list, sizeof(list)) || !scan() || count != originalCount || oldMatches || newMatches != 1 || newIndex > 255)
++        return fail("sample-rename-list-unverified");
++    constexpr size_t end = akaiSampleNameOffset + akaiSampleNameBytes;
++    if (read(newIndex) || !akaiSampleDecodeHeader(reply, size, newIndex, actual) ||
++        memcmp(actual, before, akaiSampleNameOffset) || memcmp(actual + akaiSampleNameOffset, name, akaiSampleNameBytes) ||
++        memcmp(actual + end, before + end, sizeof(actual) - end)) return fail("sample-rename-header-unverified");
++    size = sizeof(akaiSampleEditAck);
++    memcpy(reply, akaiSampleEditAck, size);
++    return 0;
++}
+\ No newline at end of file
+diff --git a/src/BlueSCSI_akai_serial.h b/src/BlueSCSI_akai_serial.h
+new file mode 100644
+index 0000000..648dcfa
+--- /dev/null
++++ b/src/BlueSCSI_akai_serial.h
+@@ -0,0 +1,965 @@
++/// @file
++/// @brief USB CDC command dispatch and SDS upload state for the AKAI initiator.
++#pragma once
++
++#include "BlueSCSI_akai_name.h"
++
++namespace {
++constexpr int akaiTarget = 6;        ///< Fixed SCSI ID of the AKAI sampler, not the initiator.
++constexpr size_t akaiMaxReply = 4096; ///< Reply budget in bytes before CDC hex encoding and framing.
++
++/// @brief Execute a six-byte command against the AKAI sampler with strict SCSI completion checks.
++/// @param cdb SCSI command descriptor block.
++/// @param[out] in Optional DATA IN buffer.
++/// @param inLen Expected DATA IN byte count.
++/// @param out Optional DATA OUT buffer.
++/// @param outLen DATA OUT byte count.
++/// @return Target SCSI status or a negative transport error.
++int akaiCommand(const uint8_t (&cdb)[6], uint8_t *in = nullptr, size_t inLen = 0,
++                const uint8_t *out = nullptr, size_t outLen = 0)
++{
++    return scsiInitiatorRunCommand(akaiTarget, cdb, sizeof(cdb), in, inLen,
++                                   out, outLen, false, 0, true);
++}
++
++constexpr uint8_t akaiEnable[6] = {0x09, 0, 1, 0, 0, 0};  ///< Enable standard MIDI-over-SCSI mode.
++constexpr uint8_t akaiDisable[6] = {0x09, 0, 0, 0, 0, 0}; ///< Leave MIDI-over-SCSI mode.
++constexpr uint8_t akaiPoll[6] = {0x0d, 0, 0, 0, 0, 0};    ///< Query pending bytes in the standard MIDI queue.
++
++#include "BlueSCSI_akai_pcm.h"
++#include "BlueSCSI_akai_loop_clear.h"
++#include "BlueSCSI_akai_hardware.h"
++
++/// @brief Convert a lowercase hexadecimal digit to its value.
++/// @param ch Character to convert.
++/// @return The nibble value (0 to 15), or -1 for an invalid character.
++int akaiHex(char ch)
++{
++    if (ch >= '0' && ch <= '9') return ch - '0';
++    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
++    return -1;
++}
++
++/// @brief Decode exactly two lowercase hexadecimal characters per output byte.
++/// @param text Input containing at least twice count characters.
++/// @param[out] bytes Buffer for count decoded bytes; may be partially written on failure.
++/// @param count Number of bytes to decode.
++/// @return True if all requested digits are valid.
++bool akaiDecode(const char *text, uint8_t *bytes, size_t count)
++{
++    for (size_t i = 0; i < count; ++i)
++    {
++        int hi = akaiHex(text[2*i]), lo = akaiHex(text[2*i + 1]);
++        if (hi < 0 || lo < 0) return false;
++        bytes[i] = (hi << 4) | lo;
++    }
++    return true;
++}
++
++/// @brief Send an SDS header or packet and wait for its matching ACK.
++/// @param payload Complete SysEx message.
++/// @param length Message length in bytes.
++/// @param sequence Expected sequence in the SDS handshake.
++/// @return 0 on ACK, -5 on timeout or disconnect, -6 for an invalid handshake,
++///         -7 on NAK, -8 on CANCEL, or the underlying SCSI error status.
++int akaiSdsSend(const uint8_t *payload, uint8_t length, uint8_t sequence)
++{
++    const uint8_t send[6] = {0x0c, 0, 0, 0, length, 0};
++    int status = akaiCommand(send, nullptr, 0, payload, length);
++    if (status != 0) return status;
++    const uint32_t start = platform_millis();
++    while (tud_cdc_connected() && (uint32_t)(platform_millis() - start) < 3000)
++    {
++        uint8_t pending[3];
++        status = akaiCommand(akaiPoll, pending, sizeof(pending));
++        if (status != 0) return status;
++        const size_t count = (size_t(pending[0]) << 16) | (size_t(pending[1]) << 8) | pending[2];
++        if (count)
++        {
++            uint8_t reply[24];
++            if (count > sizeof(reply) || count % 6) return -6;
++            const uint8_t read[6] = {0x0e, 0, pending[0], pending[1], pending[2], 0};
++            status = akaiCommand(read, reply, count);
++            if (status != 0) return status;
++            for (size_t i = 0; i < count; i += 6)
++            {
++                if (reply[i] != 0xf0 || reply[i+1] != 0x7e || reply[i+2] != 0 ||
++                    reply[i+4] != sequence || reply[i+5] != 0xf7) return -6;
++                if (reply[i+3] == 0x7e) return -7; // NAK
++                if (reply[i+3] == 0x7d) return -8; // CANCEL
++                if (reply[i+3] == 0x7f) return i + 6 == count ? 0 : -6;
++                if (reply[i+3] != 0x7c) return -6; // WAIT
++            }
++        }
++        platform_delay_ms_with_usb(10);
++        platform_reset_watchdog();
++    }
++    return -5;
++}
++
++/// @brief Tracks one upload via the MIDI Sample Dump Standard (SDS).
++/// @details An accepted header starts the upload. The final acknowledged packet or an abort
++///          clears the active state and attempts to disable MIDI-over-SCSI mode.
++struct AkaiUpload
++{
++    unsigned remaining = 0; ///< Number of SDS data packets still expected; zero means inactive.
++    uint8_t sequence = 0;   ///< Expected sequence of the next data packet, modulo 128.
++    uint32_t last = 0;      ///< Inactivity timer baseline in milliseconds, refreshed on header and non-final packet ACKs.
++
++    /// @brief Clear the upload state and disable MIDI-over-SCSI mode.
++    /// @param status Status of the operation that ended the upload.
++    /// @return The original nonzero status, or the disable command status if status was 0.
++    int stop(int status)
++    {
++        remaining = 0;
++        int cleanup = akaiCommand(akaiDisable);
++        return status != 0 ? status : cleanup;
++    }
++
++    /// @brief Validate and send an SDS header, then initialize the packet counters.
++    /// @param text Lowercase hex encoding of the 21-byte SDS header.
++    /// @return 0 if the sampler accepts the header, or a nonzero status on failure.
++    int begin(const char *text)
++    {
++        uint8_t header[21];
++        if (!akaiDecode(text, header, sizeof(header))) return -6;
++        for (size_t i = 1; i < 20; ++i)
++            if (header[i] > 0x7f) return -6;
++        if (header[0] != 0xf0 || header[1] != 0x7e || header[2] != 0 || header[3] != 1 ||
++            header[6] != 16 ||
++            header[19] != 0x7f || header[20] != 0xf7) return -6;
++        for (size_t i = 13; i < 19; ++i)
++            if (header[i]) return -6;
++        unsigned frames = unsigned(header[10]) | (unsigned(header[11]) << 7) | (unsigned(header[12]) << 14);
++        const unsigned period = unsigned(header[7]) | (unsigned(header[8]) << 7) | (unsigned(header[9]) << 14);
++        const unsigned rate = period == 1000000000u / 22050 ? 22050 :
++                              period == 1000000000u / 44100 ? 44100 : 0;
++        if (!rate || !frames || frames > 2 * rate) return -6;
++        int status = akaiCommand(akaiEnable);
++        if (status != 0) return status;
++        uint8_t pending[3];
++        status = akaiCommand(akaiPoll, pending, sizeof(pending));
++        if (status != 0) return stop(status);
++        if (pending[0] || pending[1] || pending[2]) return stop(-9);
++        status = akaiSdsSend(header, sizeof(header), 0);
++        if (status != 0) return stop(status);
++        remaining = (frames + 39) / 40;
++        sequence = 0;
++        last = platform_millis();
++        return 0;
++    }
++
++    /// @brief Validate and send the next packet of an active SDS upload.
++    /// @param text Lowercase hex encoding of the 127-byte SDS packet.
++    /// @return 0 on success, or a nonzero validation, transfer or cleanup status.
++    int packet(const char *text)
++    {
++        uint8_t data[127];
++        if (!akaiDecode(text, data, sizeof(data)) || data[0] != 0xf0 || data[1] != 0x7e ||
++            data[2] != 0 || data[3] != 2 || data[4] != sequence || data[126] != 0xf7)
++            return stop(-6);
++        uint8_t check = 0;
++        for (size_t i = 1; i < 125; ++i)
++        {
++            if (data[i] > 0x7f) return stop(-6);
++            check ^= data[i];
++        }
++        if (data[125] != check) return stop(-6);
++        int status = akaiSdsSend(data, sizeof(data), sequence);
++        if (status != 0 || remaining == 1) return stop(status);
++        --remaining;
++        sequence = (sequence + 1) & 0x7f;
++        last = platform_millis();
++        return 0;
++    }
++};
++
++#include "BlueSCSI_akai_bulk_probe.h"
++#include "BlueSCSI_akai_bulk_read.h"
++#include "BlueSCSI_akai_program_ops.h"
++#include "BlueSCSI_akai_sample_edit.h"
++#include "BlueSCSI_akai_stereo.h"
++#include "BlueSCSI_akai_multi.h"
++#include "BlueSCSI_akai_global.h"
++
++/// @brief Process AKAI USB CDC input and output, dispatch complete command lines and advance uploads.
++/// @param initiatorId Local SCSI ID. Most optional operations require ID 7.
++/// @param uploadEnabled Permit SDS sample upload.
++/// @param keygroupWriteEnabled Permit Keygroup settings writes.
++/// @param sampleDeleteEnabled Permit Sample deletion.
++/// @param workCreateEnabled Permit Program and Keygroup creation using the work selectors.
++/// @param loopWriteEnabled Permit loop edits, trim edits and loop clearing.
++/// @param bulkProbeEnabled Permit the single-block bulk upload probe.
++/// @param bulkUploadEnabled Permit streaming bulk PCM upload.
++/// @param programWriteEnabled Permit Program settings writes and rename.
++/// @param programDeleteEnabled Permit Program deletion.
++/// @param bulkReadEnabled Permit bulk PCM readback.
++/// @param sampleEditEnabled Permit guarded Sample settings edits.
++/// @param keygroupAddEnabled Permit appending a Keygroup.
++/// @param keygroupDeleteEnabled Permit Keygroup deletion.
++/// @param sampleRenameEnabled Permit guarded Sample rename.
++/// @param multiWriteEnabled Permit Multi/Part field writes.
++/// @param multiRoutingEnabled Also permit supported Multi FX and Part routing fields when Multi writes are enabled.
++/// @param stereoPointersEnabled Permit setting and clearing stereo partner pointers.
++/// @param globalWriteEnabled Permit guarded Global Misc block writes.
++/// @param multiAssignEnabled Permit experimental Program Change over SCSI.
++/// @note HWCAPS identifies firmware support only. HWSTAT reuses the read-only RSTAT exchange and does not probe boards.
++/// @pre Call only from the outer initiator loop, never from platform_poll().
++void akaiSerialPoll(int initiatorId, bool uploadEnabled, bool keygroupWriteEnabled, bool sampleDeleteEnabled,
++                    bool workCreateEnabled, bool loopWriteEnabled, bool bulkProbeEnabled, bool bulkUploadEnabled,
++                    bool programWriteEnabled, bool programDeleteEnabled, bool bulkReadEnabled, bool sampleEditEnabled,
++                    bool keygroupAddEnabled, bool keygroupDeleteEnabled, bool sampleRenameEnabled, bool multiWriteEnabled,
++                    bool multiRoutingEnabled, bool stereoPointersEnabled, bool globalWriteEnabled, bool multiAssignEnabled)
++{
++    constexpr size_t workHeaderSize = akaiProgramHeaderSize;
++    constexpr size_t keygroupPayloadSize = 3 + workHeaderSize * 2;
++    constexpr size_t maxKeygroupLine = 5 + keygroupPayloadSize * 2;
++    constexpr size_t stereoSize = 4 + 2 * akaiSampleHeaderBytes;
++    constexpr size_t stereoLine = 5 + 2 * stereoSize;
++    static_assert(stereoLine >= maxKeygroupLine, "Stereo line limit must fit keygroup writes");
++    constexpr size_t bulkLine = 5 + 2 + 2 * akaiBulkBytes;
++    constexpr size_t bulkUploadLine = 5 + 36 + 2 * akaiBulkBytes;
++    static char line[bulkUploadLine];
++    static AkaiUpload upload;
++    static AkaiBulkUpload bulkUpload;
++    static size_t lineLen = 0;
++    static uint32_t lineStart = 0;
++    static bool overflow = false;
++    static bool workKeygroupPending = false;
++    static uint8_t reply[akaiMaxReply];
++    static_assert(2 * akaiBulkReadMaxFrames <= akaiMaxReply, "Bulk PCM reply must fit the CDC buffer");
++    static char response[2 * akaiMaxReply + 4];
++    static size_t sent = 0, length = 0;
++    constexpr char cancelLine[] = "CANCEL\n";
++
++    // While PCM waits for the sampler, consume only a possible CANCEL prefix. Leave any
++    // mismatch in the FIFO and retain partial prefixes for the normal command parser.
++    auto readCancel = [&]() {
++        if (overflow || lineLen >= sizeof(cancelLine) - 1 || memcmp(line, cancelLine, lineLen)) return false;
++        while (lineLen < sizeof(cancelLine) - 1)
++        {
++            uint8_t ch;
++            if (!tud_cdc_peek(&ch) || ch != cancelLine[lineLen]) return false;
++            if (tud_cdc_read_char() < 0) return false;
++            if (ch == '\n')
++            {
++                lineLen = 0;
++                return true;
++            }
++            line[lineLen++] = static_cast<char>(ch);
++        }
++        return false;
++    };
++
++    if (!tud_cdc_connected())
++    {
++        if (upload.remaining) upload.stop(0);
++        if (bulkUpload.remaining)
++        {
++            bulkUpload.stop();
++            bulkUpload.logTiming("disconnected");
++        }
++        lineLen = sent = length = 0;
++        overflow = false;
++        workKeygroupPending = false;
++        return;
++    }
++
++    const bool sdsExpired = upload.remaining && uint32_t(platform_millis() - upload.last) >= 10000;
++    const bool bulkExpired = bulkUpload.remaining && uint32_t(platform_millis() - bulkUpload.last) >= 10000;
++    if (sdsExpired || bulkExpired)
++    {
++        if (sdsExpired) upload.stop(0);
++        if (bulkExpired)
++        {
++            bulkUpload.stop();
++            bulkUpload.logTiming("timeout");
++        }
++        overflow = overflow || lineLen != 0; // discard any partial packet up to LF
++        lineLen = 0;
++    }
++
++    if (sent < length)
++    {
++        size_t available = tud_cdc_write_available();
++        if (available > length - sent) available = length - sent;
++        if (available)
++        {
++            sent += tud_cdc_write(response + sent, available);
++            tud_cdc_write_flush();
++        }
++        return;
++    }
++
++    // Consume at most one CDC packet per outer loop; discard overlong lines.
++    for (unsigned i = 0; i < CFG_TUD_CDC_EP_BUFSIZE; ++i)
++    {
++        int ch = tud_cdc_read_char();
++        if (ch < 0) return;
++        if (!lineLen && !overflow && bulkUploadEnabled) lineStart = time_us_32();
++        if (ch != '\n')
++        {
++            const size_t limit = initiatorId != 7 ? maxKeygroupLine : bulkUploadEnabled ? bulkUploadLine :
++                                 bulkProbeEnabled ? bulkLine : stereoLine;
++            if (lineLen < limit)
++                line[lineLen++] = static_cast<char>(ch);
++            else overflow = true;
++            continue;
++        }
++
++        bool ping = !overflow && lineLen == 4 && memcmp(line, "PING", 4) == 0;
++        bool list = !overflow && lineLen == 4 && memcmp(line, "LIST", 4) == 0;
++        bool readCaps = !overflow && lineLen == 8 && memcmp(line, "READCAPS", 8) == 0;
++        bool infoCaps = !overflow && lineLen == 8 && memcmp(line, "INFOCAPS", 8) == 0;
++        bool samplerStatus = !overflow && lineLen == 4 && memcmp(line, "STAT", 4) == 0;
++        const bool hardwareStatus = !overflow && lineLen == 6 && memcmp(line, "HWSTAT", 6) == 0;
++        const bool hardwareCaps = !overflow && lineLen == 6 && memcmp(line, "HWCAPS", 6) == 0;
++        const bool globalRead = !overflow && lineLen == 4 && memcmp(line, "GDAT", 4) == 0;
++        const bool globalCaps = !overflow && lineLen == 8 && memcmp(line, "GDATCAPS", 8) == 0;
++        const bool globalWriteCaps = !overflow && lineLen == 8 && memcmp(line, "GSETCAPS", 8) == 0;
++        const bool globalWrite = !overflow && lineLen == 5 + 4 * akaiGlobalBytes && memcmp(line, "GSET ", 5) == 0;
++        const bool multiReadCaps = !overflow && lineLen == 9 && memcmp(line, "MULTICAPS", 9) == 0;
++        const bool multiAssignCaps = !overflow && lineLen == 8 && memcmp(line, "MASGCAPS", 8) == 0;
++        const bool multiAssign = !overflow && lineLen == 5 + 2 * akaiMultiAssignBytes && memcmp(line, "MASG ", 5) == 0;
++        const bool multiWriteCaps = !overflow && lineLen == 8 && memcmp(line, "MSETCAPS", 8) == 0;
++        const bool multiPitchCaps = !overflow && lineLen == 8 && memcmp(line, "MPITCAPS", 8) == 0;
++        const bool multiRoutingCaps = !overflow && lineLen == 9 && memcmp(line, "MROUTCAPS", 9) == 0;
++        const bool multiFxCaps = !overflow && lineLen == 7 && memcmp(line, "MFXCAPS", 7) == 0;
++        uint8_t multiTarget;
++        const bool multiRead = !overflow && lineLen == 7 && memcmp(line, "MDAT ", 5) == 0 && akaiDecode(line + 5, &multiTarget, 1);
++        constexpr size_t multiPartWriteSize = 2 + akaiMultiPartBytes + 1;
++        const bool multiWrite = !overflow && (lineLen == 5 + 2 * multiPartWriteSize ||
++                                lineLen == 5 + 2 * (2 + akaiMultiHeaderBytes + akaiNameBytes) ||
++                                lineLen == 5 + 2 * (2 + akaiMultiHeaderBytes + 1)) &&
++                                memcmp(line, "MSET ", 5) == 0;
++        const size_t multiWriteSize = multiWrite ? (lineLen - 5) / 2 : 0;
++        bool programs = !overflow && lineLen == 5 && memcmp(line, "PLIST", 5) == 0;
++        uint8_t ids[2] = {};
++        bool program = !overflow && lineLen == 7 && memcmp(line, "PDAT ", 5) == 0 &&
++                       akaiDecode(line + 5, ids, 1);
++        bool keygroup = !overflow && lineLen == 9 && memcmp(line, "KDAT ", 5) == 0 &&
++                        akaiDecode(line + 5, ids, 2) && ids[1] <= 0x7f;
++        uint8_t sampleId[2] = {};
++        bool sample = !overflow && lineLen == 9 && memcmp(line, "SDAT ", 5) == 0 &&
++                      akaiDecode(line + 5, sampleId, 2) && sampleId[0] == 0;
++        bool caps = !overflow && lineLen == 4 && memcmp(line, "CAPS", 4) == 0;
++        const bool pcmCaps = !overflow && lineLen == 7 && memcmp(line, "PCMCAPS", 7) == 0;
++        uint8_t pcmArgs[7];
++        const bool pcm = !overflow && lineLen == 18 && memcmp(line, "PCM ", 4) == 0 &&
++                         akaiDecode(line + 4, pcmArgs, sizeof(pcmArgs));
++        const bool bulkReadCaps = !overflow && lineLen == 12 && memcmp(line, "BULKREADCAPS", 12) == 0;
++        const bool bulkRead = !overflow && lineLen == 19 && memcmp(line, "BPCM ", 5) == 0 &&
++                              akaiDecode(line + 5, pcmArgs, sizeof(pcmArgs));
++        bool head = !overflow && lineLen == 4 + 21 * 2 && memcmp(line, "HDR ", 4) == 0;
++        constexpr size_t sampleEditSize = 1 + 2 * akaiSampleHeaderBytes;
++        static_assert(5 + 2 * sampleEditSize <= maxKeygroupLine, "Sample edit must fit the default CDC line limit");
++        const bool sampleEditCaps = !overflow && lineLen == 8 && memcmp(line, "XSETCAPS", 8) == 0;
++        const bool sampleEdit = !overflow && lineLen == 5 + 2 * sampleEditSize && memcmp(line, "XSET ", 5) == 0;
++        const bool stereoCaps = !overflow && lineLen == 8 && memcmp(line, "SPTRCAPS", 8) == 0;
++        const bool stereo = !overflow && lineLen == stereoLine && memcmp(line, "SPTR ", 5) == 0;
++        constexpr size_t sampleRenameSize = 1 + akaiSampleHeaderBytes + akaiSampleNameBytes;
++        const bool sampleRenameCaps = !overflow && lineLen == 8 && memcmp(line, "SRENCAPS", 8) == 0;
++        const bool sampleRename = !overflow && lineLen == 5 + 2 * sampleRenameSize && memcmp(line, "SREN ", 5) == 0;
++        bool data = !overflow && lineLen == 4 + 127 * 2 && memcmp(line, "DAT ", 4) == 0;
++        bool writeCaps = !overflow && lineLen == 9 && memcmp(line, "WRITECAPS", 9) == 0;
++        const bool keygroupEditCaps = !overflow && lineLen == 8 && memcmp(line, "KSETCAPS", 8) == 0;
++        bool keygroupWrite = !overflow && lineLen == maxKeygroupLine && memcmp(line, "KSET ", 5) == 0;
++        constexpr size_t programPayloadSize = 2 + workHeaderSize * 2;
++        bool programWriteCaps = !overflow && lineLen == 8 && memcmp(line, "PSETCAPS", 8) == 0;
++        const bool programEditCaps = !overflow && lineLen == 9 && memcmp(line, "PSETCAPS2", 9) == 0;
++        bool programWrite = !overflow && lineLen == 5 + programPayloadSize * 2 && memcmp(line, "PSET ", 5) == 0;
++        bool bulkCaps = !overflow && lineLen == 8 && memcmp(line, "BULKCAPS", 8) == 0;
++        bool bulk = lineLen >= 5 && memcmp(line, "BULK ", 5) == 0;
++        const bool validBulk = !overflow && lineLen == bulkLine;
++        const bool bulkUploadCaps = !overflow && lineLen == 14 && memcmp(line, "BULKUPLOADCAPS", 14) == 0;
++        const bool bulkNamed = lineLen >= 5 && memcmp(line, "BNHD ", 5) == 0;
++        const bool bulkStart = bulkNamed || (lineLen >= 5 && memcmp(line, "BHDR ", 5) == 0);
++        const bool bulkData = lineLen >= 5 && memcmp(line, "BDAT ", 5) == 0;
++        const size_t bulkInput = !overflow && lineLen >= 5 ? lineLen - 5 : 0;
++        constexpr size_t samplePayloadSize = 2 + 192 * 2;
++        bool loopCaps = !overflow && lineLen == 8 && memcmp(line, "LOOPCAPS", 8) == 0;
++        bool loopWrite = !overflow && lineLen == 5 + samplePayloadSize * 2 && memcmp(line, "SSET ", 5) == 0;
++        const bool clearCaps = !overflow && lineLen == 9 && memcmp(line, "CLEARCAPS", 9) == 0;
++        const bool clearWrite = !overflow && lineLen == 5 + samplePayloadSize * 2 && memcmp(line, "CSET ", 5) == 0;
++        bool trimCaps = !overflow && lineLen == 8 && memcmp(line, "TRIMCAPS", 8) == 0;
++        const bool loopPairCaps = !overflow && lineLen == 12 && memcmp(line, "LOOPPAIRCAPS", 12) == 0;
++        bool trimWrite = !overflow && lineLen == 5 + samplePayloadSize * 2 && memcmp(line, "TSET ", 5) == 0;
++        bool deleteCaps = !overflow && lineLen == 7 && memcmp(line, "DELCAPS", 7) == 0;
++        bool sampleDelete = !overflow && lineLen == 7 && memcmp(line, "SDEL ", 5) == 0 &&
++                            akaiDecode(line + 5, sampleId + 1, 1);
++        bool newCaps = !overflow && lineLen == 7 && memcmp(line, "NEWCAPS", 7) == 0;
++        const bool namedCreateCaps = !overflow && lineLen == 8 && memcmp(line, "PNEWCAPS", 8) == 0;
++        bool newProgram = !overflow && lineLen == 5 + workHeaderSize * 4 && memcmp(line, "PNEW ", 5) == 0;
++        bool newKeygroup = !overflow && lineLen == 5 + workHeaderSize * 4 && memcmp(line, "KNEW ", 5) == 0;
++        const bool renameCaps = !overflow && lineLen == 8 && memcmp(line, "PRENCAPS", 8) == 0;
++        const bool programDeleteCaps = !overflow && lineLen == 8 && memcmp(line, "PDELCAPS", 8) == 0;
++        const bool addCaps = !overflow && lineLen == 8 && memcmp(line, "KADDCAPS", 8) == 0;
++        uint8_t addIdentity[2 + akaiProgramNameSize];
++        const bool keygroupAdd = !overflow && lineLen == 5 + 2 * sizeof(addIdentity) &&
++                                 memcmp(line, "KADD ", 5) == 0 && akaiDecode(line + 5, addIdentity, sizeof(addIdentity));
++        const bool keygroupDeleteCaps = !overflow && lineLen == 8 && memcmp(line, "KDELCAPS", 8) == 0;
++        uint8_t deleteIdentity[5 + akaiProgramNameSize];
++        const bool keygroupDelete = !overflow && lineLen == 5 + 2 * sizeof(deleteIdentity) &&
++                                    memcmp(line, "KDEL ", 5) == 0 && akaiDecode(line + 5, deleteIdentity, sizeof(deleteIdentity));
++        uint8_t programIdentity[1 + 2 * akaiProgramNameSize];
++        const bool programRename = !overflow && lineLen == 5 + sizeof(programIdentity) * 2 &&
++                                   memcmp(line, "PREN ", 5) == 0 && akaiDecode(line + 5, programIdentity, sizeof(programIdentity));
++        const bool programDelete = !overflow && lineLen == 5 + (1 + akaiProgramNameSize) * 2 &&
++                                   memcmp(line, "PDEL ", 5) == 0 && akaiDecode(line + 5, programIdentity, 1 + akaiProgramNameSize);
++        const bool mayCreateKeygroup = workKeygroupPending;
++        if (newProgram || newKeygroup || keygroupWrite || keygroupAdd || keygroupDelete || programWrite || programRename || programDelete ||
++            loopWrite || clearWrite || trimWrite || sampleEdit || sampleRename || stereo || sampleDelete || multiWrite || multiAssign || globalWrite || head || data || bulk || bulkStart || bulkData)
++            workKeygroupPending = false;
++        const bool cancel = !overflow && lineLen == sizeof(cancelLine) - 2 && memcmp(line, cancelLine, lineLen) == 0;
++        const bool cancelCaps = !overflow && lineLen == 10 && memcmp(line, "CANCELCAPS", 10) == 0;
++        lineLen = 0;
++        overflow = false;
++        sent = 0;
++        if (cancel || (cancelCaps && !upload.remaining && !bulkUpload.remaining))
++        {
++            if (initiatorId != 7)
++                length = snprintf(response, sizeof(response), "ERR initiator-id-must-be-7\n");
++            else if (cancelCaps)
++                length = snprintf(response, sizeof(response), "AKAI-TRANSFER-CANCEL-1\n");
++            else if (upload.remaining)
++            {
++                const int sds = akaiSdsCancel(upload.sequence);
++                length = akaiCancelReply(response, sizeof(response), sds, upload.stop(0));
++            }
++            else if (bulkUpload.remaining)
++            {
++                const int cleanup = bulkUpload.stop();
++                bulkUpload.logTiming("cancelled");
++                length = akaiCancelReply(response, sizeof(response), 0, cleanup);
++            }
++            else
++                length = snprintf(response, sizeof(response), "OK IDLE\n");
++            return;
++        }
++        if (bulkUpload.remaining || (!upload.remaining && (bulkUploadCaps || bulkStart || bulkData)))
++        {
++            if (bulkUpload.remaining && !bulkData)
++            {
++                length = snprintf(response, sizeof(response), "ERR bulk-expected-data; disable %d\n", bulkUpload.stop());
++                bulkUpload.logTiming("expected-data");
++            }
++            else if (!bulkUploadEnabled || initiatorId != 7)
++                length = snprintf(response, sizeof(response), "ERR bulk-upload-disabled\n");
++            else if (bulkUploadCaps)
++                length = snprintf(response, sizeof(response), "AKAI-BULK-UPLOAD-3\n");
++            else
++                length = bulkUpload.receive(bulkStart, bulkNamed, line + 5, bulkInput, time_us_32() - lineStart,
++                                            response, sizeof(response));
++            return;
++        }
++        if (uploadEnabled && initiatorId == 7)
++        {
++            if (upload.remaining || head || data)
++            {
++                const bool active = upload.remaining != 0;
++                int status = active ? (data ? upload.packet(line + 4) : upload.stop(-6)) :
++                                      (head ? upload.begin(line + 4) : -6);
++                if (status == 0)
++                    length = snprintf(response, sizeof(response), "%s\n", upload.remaining ? "ACK" : "DONE");
++                else
++                    length = snprintf(response, sizeof(response), "ERR sds-%s %d\n", active ? "data" : "header", status);
++                return;
++            }
++            if (caps)
++            {
++                length = snprintf(response, sizeof(response), "SDS-2\n");
++                return;
++            }
++        }
++        if (bulk || bulkCaps)
++        {
++            if (!bulkProbeEnabled || initiatorId != 7)
++                length = snprintf(response, sizeof(response), "ERR bulk-disabled\n");
++            else if (bulkCaps)
++                length = snprintf(response, sizeof(response), "AKAI-BULK-PROBE-2\n");
++            else if (!validBulk)
++                length = snprintf(response, sizeof(response), "ERR bulk-input\n");
++            else
++                length = akaiRunBulkProbe(line + 5, response, sizeof(response));
++            return;
++        }
++        if (deleteCaps || (sampleDelete && (!sampleDeleteEnabled || initiatorId != 7)))
++        {
++            length = snprintf(response, sizeof(response), "%s\n",
++                              sampleDeleteEnabled && initiatorId == 7 ? "AKAI-SDEL-1" : "ERR sample-delete-disabled");
++            return;
++        }
++        if (newCaps || namedCreateCaps || ((newProgram || newKeygroup) && (!workCreateEnabled || initiatorId != 7 ||
++                                                       (newKeygroup && !mayCreateKeygroup))))
++        {
++            length = snprintf(response, sizeof(response), "%s\n", !workCreateEnabled || initiatorId != 7 ?
++                              "ERR work-create-disabled" : newCaps ? "AKAI-WORK-NEW-1" :
++                              namedCreateCaps ? "AKAI-PNAME-NEW-1" : "ERR no-pending-work-program");
++            return;
++        }
++        if (renameCaps || (programRename && (!programWriteEnabled || initiatorId != 7)))
++        {
++            length = snprintf(response, sizeof(response), "%s\n",
++                              programWriteEnabled && initiatorId == 7 ? "AKAI-PREN-1" : "ERR program-write-disabled");
++            return;
++        }
++        if (addCaps || (keygroupAdd && (!keygroupAddEnabled || initiatorId != 7)))
++        {
++            length = snprintf(response, sizeof(response), "%s\n",
++                              keygroupAddEnabled && initiatorId == 7 ? "AKAI-KADD-1" : "ERR keygroup-add-disabled");
++            return;
++        }
++        if (keygroupDeleteCaps || (keygroupDelete && (!keygroupDeleteEnabled || initiatorId != 7)))
++        {
++            length = snprintf(response, sizeof(response), "%s\n",
++                              keygroupDeleteEnabled && initiatorId == 7 ? "AKAI-KDEL-1" : "ERR keygroup-delete-disabled");
++            return;
++        }
++        if (programDeleteCaps || (programDelete && (!programDeleteEnabled || initiatorId != 7)))
++        {
++            length = snprintf(response, sizeof(response), "%s\n",
++                              programDeleteEnabled && initiatorId == 7 ? "AKAI-PDEL-1" : "ERR program-delete-disabled");
++            return;
++        }
++        if (loopPairCaps)
++        {
++            length = snprintf(response, sizeof(response), "%s\n",
++                              loopWriteEnabled && initiatorId == 7 ? "AKAI-LOOP-PAIR-1" : "ERR loop-write-disabled");
++            return;
++        }
++        if (loopCaps || (loopWrite && (!loopWriteEnabled || initiatorId != 7)))
++        {
++            length = snprintf(response, sizeof(response), "%s\n",
++                              loopWriteEnabled && initiatorId == 7 ? "AKAI-LOOP-1" : "ERR loop-write-disabled");
++            return;
++        }
++        if (trimCaps || (trimWrite && (!loopWriteEnabled || initiatorId != 7)))
++        {
++            length = snprintf(response, sizeof(response), "%s\n",
++                              loopWriteEnabled && initiatorId == 7 ? "AKAI-TRIM-1" : "ERR trim-write-disabled");
++            return;
++        }
++        if (clearCaps || (clearWrite && (!loopWriteEnabled || initiatorId != 7)))
++        {
++            length = snprintf(response, sizeof(response), "%s\n",
++                              loopWriteEnabled && initiatorId == 7 ? "AKAI-LOOP-CLEAR-1" : "ERR loop-clear-disabled");
++            return;
++        }
++        if (sampleRenameCaps || (sampleRename && (!sampleRenameEnabled || initiatorId != 7)))
++        {
++            length = snprintf(response, sizeof(response), "%s\n",
++                              sampleRenameEnabled && initiatorId == 7 ? "AKAI-SREN-1" : "ERR sample-rename-disabled");
++            return;
++        }
++        if (stereoCaps || (stereo && (!stereoPointersEnabled || initiatorId != 7)))
++        {
++            length = snprintf(response, sizeof(response), "%s\n",
++                              stereoPointersEnabled && initiatorId == 7 ? "AKAI-SPTR-2" : "ERR stereo-pointers-disabled");
++            return;
++        }
++        if (sampleEditCaps || (sampleEdit && (!sampleEditEnabled || initiatorId != 7)))
++        {
++            length = snprintf(response, sizeof(response), "%s\n",
++                              sampleEditEnabled && initiatorId == 7 ? "AKAI-SAMPLE-EDIT-1" : "ERR sample-edit-disabled");
++            return;
++        }
++        if (bulkReadCaps || bulkRead)
++        {
++            if (!bulkReadEnabled || initiatorId != 7)
++                length = snprintf(response, sizeof(response), "ERR bulk-read-disabled\n");
++            else if (bulkReadCaps)
++                length = snprintf(response, sizeof(response), "AKAI-BULK-READ-1\n");
++            else
++                length = akaiBulkRead(pcmArgs, response, sizeof(response));
++            return;
++        }
++        if (pcmCaps || pcm)
++        {
++            if (initiatorId != 7)
++                length = snprintf(response, sizeof(response), "ERR initiator-id-must-be-7\n");
++            else if (pcmCaps)
++                length = snprintf(response, sizeof(response), "AKAI-PCM-1\n");
++            else
++                length = akaiPcmRead(pcmArgs, response, sizeof(response), readCancel);
++            return;
++        }
++        if (multiReadCaps || multiWriteCaps || multiPitchCaps || multiRoutingCaps || multiFxCaps || (multiWrite && !multiWriteEnabled))
++        {
++            length = snprintf(response, sizeof(response), "%s\n", initiatorId != 7 ? "ERR initiator-id-must-be-7" :
++                              multiReadCaps ? "AKAI-MULTI-READ-1" : !multiWriteEnabled ? "ERR multi-write-disabled" :
++                              multiFxCaps ? (multiRoutingEnabled ? "AKAI-MULTI-FX-1" : "ERR multi-routing-disabled") :
++                              multiRoutingCaps ? (multiRoutingEnabled ? "AKAI-MULTI-ROUTING-1" : "ERR multi-routing-disabled") :
++                              multiPitchCaps ? "AKAI-MULTI-PITCH-1" : "AKAI-MULTI-WRITE-1");
++            return;
++        }
++        if (globalCaps)
++        {
++            length = snprintf(response, sizeof(response), "%s\n",
++                              initiatorId == 7 ? "AKAI-GLOBAL-READ-1" : "ERR initiator-id-must-be-7");
++            return;
++        }
++        if (globalWriteCaps || (globalWrite && !globalWriteEnabled))
++        {
++            length = snprintf(response, sizeof(response), "%s\n", initiatorId != 7 ? "ERR initiator-id-must-be-7" :
++                              globalWriteEnabled ? "AKAI-GLOBAL-WRITE-1" : "ERR global-write-disabled");
++            return;
++        }
++        if (multiAssignCaps || (multiAssign && !multiAssignEnabled))
++        {
++            length = snprintf(response, sizeof(response), "%s\n", initiatorId != 7 ? "ERR initiator-id-must-be-7" :
++                              multiAssignEnabled ? "AKAI-MULTI-ASSIGN-1" : "ERR multi-assign-disabled");
++            return;
++        }
++        if (hardwareCaps)
++        {
++            length = snprintf(response, sizeof(response), "%s\n",
++                              initiatorId == 7 ? "AKAI-HARDWARE-1" : "ERR initiator-id-must-be-7");
++            return;
++        }
++        const bool metadata = list || programs || program || keygroup || samplerStatus || hardwareStatus || globalRead || globalWrite || multiAssign || sample || sampleDelete || programRename || programDelete ||
++                              newProgram || newKeygroup || keygroupAdd || keygroupDelete || loopWrite || clearWrite || trimWrite ||
++                              programWrite || sampleEdit || sampleRename || stereo || multiRead || multiWrite;
++        if (programWriteCaps || programEditCaps || (programWrite && (!programWriteEnabled || initiatorId != 7)))
++        {
++            length = snprintf(response, sizeof(response), "%s\n",
++                              programWriteEnabled && initiatorId == 7 ? (programEditCaps ? "AKAI-PSET-2" : "AKAI-PSET-1") :
++                              "ERR program-write-disabled");
++            return;
++        }
++        if (writeCaps || keygroupEditCaps || keygroupWrite)
++        {
++            if (!keygroupWriteEnabled || initiatorId != 7 || writeCaps || keygroupEditCaps)
++            {
++                length = snprintf(response, sizeof(response), "%s\n",
++                                  keygroupWriteEnabled && initiatorId == 7 ? (keygroupEditCaps ? "AKAI-KSET-2" : "AKAI-KSET-1") :
++                                  "ERR keygroup-write-disabled");
++                return;
++            }
++        }
++        else if (ping || readCaps || infoCaps || !metadata || initiatorId != 7)
++        {
++            length = snprintf(response, sizeof(response), "%s\n", ping ? "AKAI-LIST-1" :
++                              (initiatorId != 7 && (metadata || readCaps || infoCaps) ? "ERR initiator-id-must-be-7" :
++                               (readCaps ? "AKAI-PROGRAM-1" : infoCaps ? "AKAI-INFO-1" : "ERR invalid-command")));
++            return;
++        }
++
++        const uint8_t opcode = samplerStatus || hardwareStatus ? 0x00 : list ? 0x04 : programs ? 0x02 :
++                               program ? 0x06 : keygroup ? 0x08 : sample ? 0x0a : sampleDelete ? 0x14 :
++                               programRename ? 0x28 : programDelete ? 0x12 :
++                               (newProgram || programWrite) ? 0x07 : (loopWrite || clearWrite || trimWrite) ? 0x0b : 0x09;
++        uint8_t request[6 + keygroupPayloadSize] = {0xf0, 0x47, 0, opcode, 0x48};
++        size_t requestLen = 5;
++        uint8_t createdName[akaiProgramNameSize];
++        if (newProgram || newKeygroup)
++        {
++            // Lakai create selectors are septets, unlike header readback indexes.
++            request[requestLen++] = newProgram ? 0x7e : 0x7f;
++            request[requestLen++] = 1;
++            if (newKeygroup) request[requestLen++] = 0;
++            uint8_t *nibbles = request + requestLen;
++            bool valid = akaiDecode(line + 5, nibbles, workHeaderSize * 2);
++            for (size_t j = 0; valid && j < workHeaderSize * 2; ++j) valid = nibbles[j] <= 0xf;
++            if (valid)
++            {
++                auto byte = [nibbles](size_t i) { return nibbles[i*2] | (nibbles[i*2 + 1] << 4); };
++                valid = byte(0) == (newProgram ? 1 : 2) && byte(newProgram ? 19 : 3) <= 60 &&
++                        byte(newProgram ? 20 : 4) >= 60 && byte(newProgram ? 20 : 4) <= 127;
++                if (newProgram)
++                {
++                    for (size_t j = 0; j < sizeof(createdName); ++j) createdName[j] = byte(3 + j);
++                    valid = valid && byte(42) == 1 && akaiValidName(createdName);
++                }
++                else
++                    for (size_t z = 0; valid && z < 4; ++z)
++                        for (size_t j = 0; valid && j < akaiNameBytes; ++j)
++                            valid = byte(0x22 + z*0x18 + j) == akaiNameSpace;
++            }
++            if (!valid)
++            {
++                length = snprintf(response, sizeof(response), "ERR invalid-work-header\n");
++                return;
++            }
++            requestLen += workHeaderSize * 2;
++        }
++        else if (programRename || programDelete)
++        {
++            const uint8_t *oldName = programIdentity + 1;
++            const uint8_t *newName = oldName + akaiProgramNameSize;
++            if (!akaiValidName(oldName) || (programRename && (!akaiValidName(newName) ||
++                memcmp(oldName, newName, akaiProgramNameSize) == 0)))
++            {
++                length = snprintf(response, sizeof(response), "ERR invalid-program-name\n");
++                return;
++            }
++            requestLen += akaiProgramEditPayload(request + requestLen, programIdentity[0], programRename ? newName : nullptr);
++        }
++        else if (programWrite || keygroupWrite)
++        {
++            const size_t bytes = keygroupWrite ? keygroupPayloadSize : programPayloadSize;
++            if (!akaiDecode(line + 5, request + 5, bytes) || !akaiValidSettingsPayload(request + 5, keygroupWrite))
++            {
++                length = snprintf(response, sizeof(response), "ERR invalid-%s-header\n", keygroupWrite ? "keygroup" : "program");
++                return;
++            }
++            requestLen += bytes;
++        }
++        else if (loopWrite || clearWrite || trimWrite)
++        {
++            uint8_t *body = request + 5;
++            bool valid = akaiDecode(line + 5, body, samplePayloadSize) && body[0] <= 127 && body[1] <= 1;
++            for (size_t j = 2; valid && j < samplePayloadSize; ++j) valid = body[j] <= 0xf;
++            if (valid)
++            {
++                auto byte = [body](size_t i) -> uint32_t { return body[2 + i*2] | (body[3 + i*2] << 4); };
++                auto le32 = [&byte](size_t i) { return byte(i) | (byte(i+1) << 8) |
++                                                      (byte(i+2) << 16) | (byte(i+3) << 24); };
++                const uint32_t at = le32(38), len = le32(44);
++                if (clearWrite)
++                {
++                    valid = akaiValidLoopClear(byte, le32);
++                }
++                else if (trimWrite)
++                {
++                    const uint32_t first = le32(30), last = le32(34);
++                    valid = (byte(0) == 3 || byte(0) == 0x83) && byte(15) == 0x80 && byte(16) <= 4 && byte(19) <= 3 &&
++                            first <= last && last < le32(26);
++                    for (size_t off = 38; valid && byte(19) < 2 && off < 134; off += 12)
++                    {
++                        if (byte(off + 10) == 0 && byte(off + 11) == 0) continue;
++                        const uint32_t at = le32(off), len = le32(off + 6);
++                        const uint32_t fraction = byte(off + 4) != 0 || byte(off + 5) != 0;
++                        valid = first <= at && at <= last && len <= at - first && fraction <= at - first - len;
++                    }
++                }
++                else
++                {
++                    valid = (byte(0) == 3 || byte(0) == 0x83) && byte(15) == 0x80 && byte(16) == 1 && byte(19) == 1 &&
++                        at >= 16 && at < le32(26) && at <= le32(34) && len >= 2 && len <= at &&
++                        at - len >= le32(30) && byte(42) == 0 && byte(43) == 0 &&
++                        (byte(48) | (byte(49) << 8)) == 9999;
++                }
++            }
++            if (!valid)
++            {
++                length = snprintf(response, sizeof(response), "%s\n", trimWrite ? "ERR invalid-trim-header" :
++                                  clearWrite ? "ERR invalid-loop-clear-header" : "ERR invalid-loop-header");
++                return;
++            }
++            requestLen += samplePayloadSize;
++        }
++        else if (sample || sampleDelete)
++        {
++            request[requestLen++] = sampleId[1] & 0x7f;
++            request[requestLen++] = sampleId[1] >> 7;
++        }
++        else if (program || keygroup)
++        {
++            request[requestLen++] = ids[0] & 0x7f;
++            request[requestLen++] = ids[0] >> 7;
++            if (keygroup) request[requestLen++] = ids[1];
++        }
++        request[requestLen++] = 0xf7;
++        uint8_t pending[3] = {};
++        const char *stage = "enable";
++        size_t count = 0;
++        auto exchange = [&](const uint8_t *message, size_t bytes) -> int {
++            count = 0;
++            stage = "initial-poll";
++            int status = akaiCommand(akaiPoll, pending, sizeof(pending));
++            if (status == 0 && (pending[0] || pending[1] || pending[2]))
++            {
++                stage = "stale-reply";
++                status = -5;
++            }
++            if (status == 0)
++            {
++                stage = "send";
++                const uint8_t send[6] = {0x0c, 0, 0, uint8_t(bytes >> 8), uint8_t(bytes), 0};
++                status = akaiCommand(send, nullptr, 0, message, bytes);
++            }
++            if (status == 0)
++            {
++                // The sampler can return one SysEx in multiple MIDI-over-SCSI reads.
++                // Keep the interface enabled until the end of the same reply.
++                const uint32_t start = platform_millis();
++                do
++                {
++                    stage = "poll";
++                    status = akaiCommand(akaiPoll, pending, sizeof(pending));
++                    if (status != 0) break;
++                    const size_t chunk = (static_cast<size_t>(pending[0]) << 16) |
++                                         (static_cast<size_t>(pending[1]) << 8) | pending[2];
++                    if (chunk)
++                    {
++                        if (chunk > sizeof(reply) - count)
++                        {
++                            stage = "reply-too-large";
++                            status = -5;
++                            break;
++                        }
++                        stage = "read";
++                        const uint8_t read[6] = {0x0e, 0, pending[0], pending[1], pending[2], 0};
++                        status = akaiCommand(read, reply + count, chunk);
++                        if (status != 0) break;
++                        count += chunk;
++                        if (reply[count - 1] == 0xf7) break;
++                    }
++                    platform_delay_ms_with_usb(10);
++                    platform_reset_watchdog();
++                } while (static_cast<uint32_t>(platform_millis() - start) < 2000 && tud_cdc_connected());
++                if (status == 0 && (count == 0 || reply[count - 1] != 0xf7))
++                {
++                    stage = count == 0 ? "reply-timeout" : "reply-incomplete";
++                    status = -5;
++                }
++            }
++            return status;
++        };
++        const char *guardError = nullptr;
++        uint8_t edit[stereoSize];
++        if (multiAssign && !akaiDecode(line + 5, edit, akaiMultiAssignBytes))
++        {
++            length = snprintf(response, sizeof(response), "ERR invalid-multi-assignment-hex\n");
++            return;
++        }
++        if (globalWrite && (!akaiDecode(line + 5, edit, 2 * akaiGlobalBytes) ||
++                            (guardError = akaiGlobalValidate(edit, edit + akaiGlobalBytes))))
++        {
++            length = snprintf(response, sizeof(response), "ERR %s\n", guardError ? guardError : "invalid-global-hex");
++            return;
++        }
++        if (stereo && !akaiDecode(line + 5, edit, stereoSize))
++        {
++            length = snprintf(response, sizeof(response), "ERR invalid-stereo-hex\n");
++            return;
++        }
++        if (multiWrite && (!akaiDecode(line + 5, edit, multiWriteSize) ||
++                           !akaiMultiWriteSize(edit, multiWriteSize)))
++        {
++            length = snprintf(response, sizeof(response), "ERR invalid-multi-payload\n");
++            return;
++        }
++        if (sampleRename && !akaiDecode(line + 5, edit, sampleRenameSize))
++        {
++            length = snprintf(response, sizeof(response), "ERR invalid-sample-rename-hex\n");
++            return;
++        }
++        if (sampleEdit)
++        {
++            guardError = akaiDecode(line + 5, edit, sampleEditSize) ?
++                akaiValidateSampleEdit(edit + 1, edit + 1 + akaiSampleHeaderBytes) : "invalid-sample-edit-hex";
++            if (guardError)
++            {
++                length = snprintf(response, sizeof(response), "ERR %s\n", guardError);
++                return;
++            }
++        }
++        int status = akaiCommand(akaiEnable);
++        if (status == 0)
++        {
++            if (newProgram || programRename || programDelete)
++            {
++                constexpr uint8_t listRequest[] = {0xf0, 0x47, 0, 0x02, 0x48, 0xf7};
++                status = exchange(listRequest, sizeof(listRequest));
++                if (status == 0)
++                    guardError = akaiCheckProgramList(reply, count,
++                        newProgram ? createdName : programRename ? programIdentity + 1 + akaiProgramNameSize : nullptr,
++                        newProgram ? nullptr : programIdentity + 1,
++                        newProgram ? 0 : programIdentity[0], programDelete);
++            }
++            if (programWrite || keygroupWrite)
++                status = akaiGuardSettingsWrite(request + 5, keygroupWrite, reply, count, guardError, exchange);
++            if (status == 0 && !guardError)
++            {
++                auto settle = [] {
++                    for (unsigned i = 0; i < 50 && tud_cdc_connected(); ++i)
++                    {
++                        platform_delay_ms_with_usb(10);
++                        platform_reset_watchdog();
++                    }
++                };
++                if (multiAssign)
++                    guardError = akaiMultiAssign(edit, reply, count, exchange,
++                        [](const uint8_t (&cdb)[6], const uint8_t *midi, size_t bytes) {
++                            return akaiCommand(cdb, nullptr, 0, midi, bytes);
++                        }, tud_cdc_connected, settle);
++                else if (globalRead || globalWrite)
++                    status = akaiGlobalAccess(globalWrite ? edit : nullptr, edit + akaiGlobalBytes,
++                                              reply, count, guardError, exchange, tud_cdc_connected, settle);
++                else if (multiRead || multiWrite)
++                    status = akaiMultiAccess(multiWrite ? edit : &multiTarget, multiWrite, reply, count, guardError,
++                                             exchange, tud_cdc_connected, settle, multiRoutingEnabled);
++                else if (keygroupAdd)
++                    status = akaiAppendKeygroup(addIdentity, reply, count, guardError, exchange, tud_cdc_connected);
++                else if (keygroupDelete)
++                    status = akaiDeleteKeygroup(deleteIdentity, reply, count, guardError, exchange, tud_cdc_connected);
++                else if (sampleRename)
++                    status = akaiRenameSample(edit[0], edit + 1, edit + 1 + akaiSampleHeaderBytes,
++                                              reply, count, guardError, exchange, tud_cdc_connected);
++                else if (stereo)
++                    status = akaiStereoPointers(edit, reply, count, guardError, exchange, tud_cdc_connected);
++                else if (sampleEdit)
++                    status = akaiApplySampleEdit(edit[0], edit + 1, edit + 1 + akaiSampleHeaderBytes,
++                                                reply, count, guardError, exchange, tud_cdc_connected);
++                else if (tud_cdc_connected()) status = exchange(request, requestLen);
++                else guardError = "disconnected";
++            }
++            int cleanup = akaiCommand(akaiDisable);
++            if (guardError)
++            {
++                length = cleanup ? snprintf(response, sizeof(response), "ERR %s; disable %d\n", guardError, cleanup) :
++                                   snprintf(response, sizeof(response), "ERR %s\n", guardError);
++                return;
++            }
++            if (status == 0 && cleanup != 0)
++            {
++                stage = "disable";
++                status = cleanup;
++            }
++            else if (cleanup != 0)
++            {
++                length = snprintf(response, sizeof(response), "ERR %s %d; disable %d\n", stage, status, cleanup);
++                return;
++            }
++        }
++        if (status != 0)
++        {
++            length = snprintf(response, sizeof(response), "ERR %s %d\n", stage, status);
++            return;
++        }
++        if (multiAssign)
++        {
++            length = snprintf(response, sizeof(response), "OK\n");
++            return;
++        }
++        if (hardwareStatus)
++        {
++            length = akaiHardwareReport(reply, count, response, sizeof(response));
++            if (!length) length = snprintf(response, sizeof(response), "ERR hardware-report-too-large\n");
++            return;
++        }
++        const bool acknowledged = count == sizeof(akaiProgramAck) && memcmp(reply, akaiProgramAck, count) == 0;
++        if ((programRename || programDelete) && !acknowledged)
++        {
++            if (count == sizeof(akaiProgramAck) && memcmp(reply, akaiProgramAck, 5) == 0 && reply[5] <= 127)
++                length = snprintf(response, sizeof(response), "ERR program-rejected %u\n", unsigned(reply[5]));
++            else
++                length = snprintf(response, sizeof(response), "ERR invalid-program-ack\n");
++            return;
++        }
++        if (newProgram && acknowledged)
++            workKeygroupPending = true;
++        memcpy(response, "OK ", 3);
++        constexpr char hex[] = "0123456789abcdef";
++        for (size_t j = 0; j < count; ++j)
++        {
++            response[3 + 2*j] = hex[reply[j] >> 4];
++            response[4 + 2*j] = hex[reply[j] & 15];
++        }
++        response[3 + 2*count] = '\n';
++        length = 4 + 2*count;
++        return;
++    }
++}
++} // namespace
+\ No newline at end of file
+diff --git a/src/BlueSCSI_akai_stereo.h b/src/BlueSCSI_akai_stereo.h
+new file mode 100644
+index 0000000..be640e6
+--- /dev/null
++++ b/src/BlueSCSI_akai_stereo.h
+@@ -0,0 +1,117 @@
++/// @file
++/// @brief Guarded stereo partner pointer edits for AKAI Sample headers.
++#pragma once
++
++#include "BlueSCSI_akai_name.h"
++
++/// @brief Set or clear reciprocal stereo partner pointers and the stereo tag without changing PCM addresses.
++/// @param[in,out] args Program index, Keygroup selector with clear flag in bit 7, two Sample indices,
++///                     and two 192-byte Sample snapshots. The snapshots are updated as writes are attempted.
++/// @param[out] reply Buffer populated by the exchange callback; contains the ACK on success.
++/// @param[out] size Length of the latest reply, in bytes.
++/// @param[out] error Diagnostic string on validation or verification failure; initialize to nullptr.
++/// @param exchange Callable taking a SysEx request and byte count and returning transport status;
++///                 it updates reply and size.
++/// @param connected Callable reporting whether the CDC client remains connected.
++/// @return Transport status for initial queries, or 0 (check error to distinguish success from failure).
++/// @warning This experimental SSPAIR operation is not atomic. Inspect sampler RAM if verification fails.
++template <typename Exchange, typename Connected>
++int akaiStereoPointers(uint8_t *args, uint8_t *reply, size_t &size, const char *&error,
++                       Exchange exchange, Connected connected)
++{
++    const uint8_t program = args[0], kg = args[1] & 127;
++    const bool clear = args[1] & 128;
++    const uint8_t *indices = args + 2;
++    uint8_t *headers[] = {args + 4, args + 4 + akaiSampleHeaderBytes};
++    auto fail = [&error](const char *reason) { error = reason; return 0; };
++    if (indices[0] == indices[1] || !memcmp(headers[0] + 3, headers[1] + 3, 12))
++        return fail("stereo-same-sample");
++    for (auto h : headers)
++        if ((h[0] != 3 && (!clear || h[0] != 0x83)) || h[15] != 0x80 || !akaiValidName(h + 3))
++            return fail("stereo-invalid-xl-header");
++    if (headers[0][0] != headers[1][0]) return fail("stereo-mismatched-tags");
++    if (!clear && (!akaiSampleLe32(headers[0] + 26) || !akaiSampleLe16(headers[0] + 138) ||
++        memcmp(headers[0] + 26, headers[1] + 26, 4) || memcmp(headers[0] + 138, headers[1] + 138, 2)))
++        return fail("stereo-length-or-rate-mismatch");
++
++    constexpr uint8_t list[] = {0xf0, 0x47, 0, 0x04, 0x48, 0xf7};
++    constexpr uint8_t listPrefix[] = {0xf0, 0x47, 0, 0x05, 0x48};
++    int status = exchange(list, sizeof(list));
++    if (status) return status;
++    if (size < 8 || memcmp(reply, listPrefix, sizeof(listPrefix)) || reply[size - 1] != 0xf7 ||
++        reply[5] > 127 || reply[6] > 127) return fail("stereo-invalid-list");
++    const unsigned count = reply[5] | (unsigned(reply[6]) << 7);
++    if (size != 8 + count * 12) return fail("stereo-invalid-list");
++    for (unsigned i = 0; i < 2; ++i)
++    {
++        unsigned matches = 0;
++        for (unsigned j = 0; j < count; ++j) matches += !memcmp(reply + 7 + 12*j, headers[i] + 3, 12);
++        if (indices[i] >= count || matches != 1 || memcmp(reply + 7 + 12*indices[i], headers[i] + 3, 12))
++            return fail("stereo-sample-identity-mismatch");
++    }
++
++    uint8_t raw[akaiSampleHeaderBytes];
++    const uint8_t pd[] = {0xf0, 0x47, 0, 0x06, 0x48, uint8_t(program & 127), uint8_t(program >> 7), 0xf7};
++    status = exchange(pd, sizeof(pd));
++    if (status) return status;
++    if (!akaiSettingsHeader(reply, size, program, -1, raw) || kg >= raw[42]) return fail("stereo-invalid-program");
++    const uint8_t kd[] = {0xf0, 0x47, 0, 0x08, 0x48, pd[5], pd[6], kg, 0xf7};
++    status = exchange(kd, sizeof(kd));
++    if (status) return status;
++    if (!akaiSettingsHeader(reply, size, program, kg, raw)) return fail("stereo-invalid-keygroup");
++    unsigned address[2] = {};
++    for (unsigned i = 0; i < 2; ++i)
++    {
++        for (unsigned z = 34; z < 130; z += 24)
++            if (!memcmp(raw + z, headers[i] + 3, 12))
++            {
++                const unsigned value = akaiSampleLe16(raw + z + 22);
++                if (!value || value == 0xffff || (address[i] && address[i] != value))
++                    return fail("stereo-unresolved-address");
++                address[i] = value;
++            }
++        if (!address[i]) return fail("stereo-unresolved-address");
++        for (unsigned z = 34; z < 130; z += 24)
++            if (akaiSampleLe16(raw + z + 22) == address[i] && memcmp(raw + z, headers[i] + 3, 12))
++                return fail("stereo-ambiguous-address");
++    }
++
++    auto check = [&](unsigned i) {
++        const uint8_t read[] = {0xf0, 0x47, 0, 0x0a, 0x48, uint8_t(indices[i] & 127), uint8_t(indices[i] >> 7), 0xf7};
++        return !exchange(read, sizeof(read)) && akaiSampleDecodeHeader(reply, size, indices[i], raw) &&
++               !memcmp(raw, headers[i], sizeof(raw));
++    };
++    const bool reciprocal = akaiSampleLe16(headers[0] + 136) == address[1] &&
++                            akaiSampleLe16(headers[1] + 136) == address[0];
++    for (unsigned i = 0; i < 2; ++i)
++    {
++        const unsigned current = akaiSampleLe16(headers[i] + 136);
++        if (clear ? !reciprocal : (!reciprocal && current != 0 && current != 0xffff))
++            return fail("stereo-existing-pointer-mismatch");
++        if (!check(i)) return fail("stereo-stale-header");
++    }
++    // Establish both pointers before setting either stereo tag. When clearing,
++    // remove both tags first. An older reciprocal 0x03 pair needs only tag writes.
++    auto writeField = [&](unsigned i, AkaiSampleField field, unsigned value) {
++        const unsigned current = field.size == 1 ? headers[i][field.offset] : akaiSampleLe16(headers[i] + field.offset);
++        if (current == value) return true;
++        if (!connected() || !check(i)) return false;
++        headers[i][field.offset] = uint8_t(value);
++        if (field.size == 2) headers[i][field.offset + 1] = uint8_t(value >> 8);
++        uint8_t request[17];
++        const size_t bytes = akaiSampleFieldRequest(request, indices[i], field, headers[i]);
++        return !exchange(request, bytes) && size == sizeof(akaiSampleEditAck) &&
++               !memcmp(reply, akaiSampleEditAck, size) && check(i);
++    };
++    for (unsigned phase = 0; phase < 2; ++phase)
++        for (unsigned i = 0; i < 2; ++i)
++        {
++            const bool tag = clear ? phase == 0 : phase == 1;
++            if (!(tag ? writeField(i, {0, 1}, clear ? 3 : 0x83)
++                      : writeField(i, {136, 2}, clear ? 0xffff : address[1-i])))
++                return fail("stereo-write-unverified-inspect-ram");
++        }
++    if (!check(0) || !check(1)) return fail("stereo-pair-unverified-inspect-ram");
++    memcpy(reply, akaiSampleEditAck, size = sizeof(akaiSampleEditAck));
++    return 0;
++}
+\ No newline at end of file
+diff --git a/src/BlueSCSI_initiator.cpp b/src/BlueSCSI_initiator.cpp
+index ce196b1..aad5e5e 100644
+--- a/src/BlueSCSI_initiator.cpp
++++ b/src/BlueSCSI_initiator.cpp
+@@ -68,9 +68,33 @@ bool scsiInitiatorReadCapacity(int target_id, uint32_t *sectorcount, uint32_t *s
+ 
+ #else
+ 
++#include <tusb.h>
++
+ // From BlueSCSI.cpp
+ extern bool g_sdcard_present;
+ 
++static bool g_akai_serial = false;
++static bool g_akai_upload = false;
++static bool g_akai_bulk_probe = false;
++static bool g_akai_bulk_upload = false;
++static bool g_akai_bulk_read = false;
++static bool g_akai_keygroup_write = false;
++static bool g_akai_keygroup_add = false;
++static bool g_akai_keygroup_delete = false;
++static bool g_akai_program_write = false;
++static bool g_akai_program_delete = false;
++static bool g_akai_sample_delete = false;
++static bool g_akai_work_create = false;
++static bool g_akai_loop_write = false;
++static bool g_akai_sample_edit = false;
++static bool g_akai_sample_rename = false;
++static bool g_akai_stereo_pointers = false;
++static bool g_akai_multi_write = false;
++static bool g_akai_multi_routing = false;
++static bool g_akai_global_write = false;
++static bool g_akai_multi_assign = false;
++#include "BlueSCSI_akai_serial.h"
++
+ /*************************************
+  * High level initiator mode logic   *
+  *************************************/
+@@ -144,6 +168,32 @@ void scsiInitiatorInit()
+     g_initiator_state.use_identify = ini_getbool("SCSI", "InitiatorIdentify", true, CONFIGFILE);
+     g_initiator_state.use_vhd_format = ini_getbool("SCSI", "InitiatorVHD", false, CONFIGFILE);
+ 
++    g_akai_serial = ini_getbool("SCSI", "InitiatorAkaiSerial", false, CONFIGFILE);
++    g_akai_upload = g_akai_serial && ini_getbool("SCSI", "InitiatorAkaiSdsUpload", false, CONFIGFILE);
++    g_akai_bulk_probe = g_akai_serial && ini_getbool("SCSI", "InitiatorAkaiBulkProbe", false, CONFIGFILE);
++    g_akai_bulk_upload = g_akai_serial && ini_getbool("SCSI", "InitiatorAkaiBulkUpload", false, CONFIGFILE);
++    g_akai_bulk_read = g_akai_serial && ini_getbool("SCSI", "InitiatorAkaiBulkRead", false, CONFIGFILE);
++    g_akai_keygroup_write = g_akai_serial && ini_getbool("SCSI", "InitiatorAkaiKeygroupWrite", false, CONFIGFILE);
++    g_akai_keygroup_add = g_akai_serial && ini_getbool("SCSI", "InitiatorAkaiKeygroupAdd", false, CONFIGFILE);
++    g_akai_keygroup_delete = g_akai_serial && ini_getbool("SCSI", "InitiatorAkaiKeygroupDelete", false, CONFIGFILE);
++    g_akai_program_write = g_akai_serial && ini_getbool("SCSI", "InitiatorAkaiProgramWrite", false, CONFIGFILE);
++    g_akai_program_delete = g_akai_serial && ini_getbool("SCSI", "InitiatorAkaiProgramDelete", false, CONFIGFILE);
++    g_akai_sample_delete = g_akai_serial && ini_getbool("SCSI", "InitiatorAkaiSampleDelete", false, CONFIGFILE);
++    g_akai_work_create = g_akai_serial && ini_getbool("SCSI", "InitiatorAkaiWorkCreate", false, CONFIGFILE);
++    g_akai_loop_write = g_akai_serial && ini_getbool("SCSI", "InitiatorAkaiLoopWrite", false, CONFIGFILE);
++    g_akai_sample_edit = g_akai_serial && ini_getbool("SCSI", "InitiatorAkaiSampleEdit", false, CONFIGFILE);
++    g_akai_sample_rename = g_akai_serial && ini_getbool("SCSI", "InitiatorAkaiSampleRename", false, CONFIGFILE);
++    g_akai_stereo_pointers = g_akai_serial && ini_getbool("SCSI", "InitiatorAkaiStereoPointers", false, CONFIGFILE);
++    g_akai_multi_write = g_akai_serial && ini_getbool("SCSI", "InitiatorAkaiMultiWrite", false, CONFIGFILE);
++    g_akai_multi_routing = g_akai_multi_write && ini_getbool("SCSI", "InitiatorAkaiMultiRoutingWrite", false, CONFIGFILE);
++    g_akai_global_write = g_akai_serial && ini_getbool("SCSI", "InitiatorAkaiGlobalWrite", false, CONFIGFILE);
++    g_akai_multi_assign = g_akai_serial && ini_getbool("SCSI", "InitiatorAkaiMultiAssign", false, CONFIGFILE);
++    platform_usb_reserve_cdc(g_akai_serial);
++    if (g_akai_upload)
++        logmsg("AKAI USB serial mode with SDS upload (target ID 6)");
++    else if (g_akai_serial)
++        logmsg("AKAI list-only USB serial mode (target ID 6)");
++
+     // treat initiator id as already imaged drive so it gets skipped
+     g_initiator_state.drives_imaged = 1 << g_initiator_state.initiator_id;
+ 
+@@ -280,6 +330,16 @@ void scsiInitiatorMainLoop()
+         scsiHostPhyReset();
+     }
+ 
++    if (g_akai_serial)
++    {
++        akaiSerialPoll(g_initiator_state.initiator_id, g_akai_upload, g_akai_keygroup_write,
++                       g_akai_sample_delete, g_akai_work_create, g_akai_loop_write, g_akai_bulk_probe,
++                       g_akai_bulk_upload, g_akai_program_write, g_akai_program_delete, g_akai_bulk_read, g_akai_sample_edit,
++                       g_akai_keygroup_add, g_akai_keygroup_delete, g_akai_sample_rename, g_akai_multi_write,
++                       g_akai_multi_routing, g_akai_stereo_pointers, g_akai_global_write, g_akai_multi_assign);
++        return;
++    }
++
+ #ifdef PLATFORM_MASS_STORAGE
+     if (g_msc_initiator)
+     {
+@@ -740,7 +800,8 @@ int scsiInitiatorRunCommand(int target_id,
+                             const uint8_t *command, size_t cmdLen,
+                             uint8_t *bufIn, size_t bufInLen,
+                             const uint8_t *bufOut, size_t bufOutLen,
+-                            bool returnDataPhase, uint32_t timeout)
++                            bool returnDataPhase, uint32_t timeout,
++                            bool requireFullTransfer)
+ {
+     // SCSI-3 targets take the LUN from the IDENTIFY message and reject
+     // anything selected without one (ILLEGAL REQUEST / LUN NOT SUPPORTED).
+@@ -763,6 +824,10 @@ int scsiInitiatorRunCommand(int target_id,
+ 
+     SCSI_PHASE phase;
+     int status = -1;
++    bool commandSent = false;
++    bool inComplete = bufInLen == 0;
++    bool outComplete = bufOutLen == 0;
++    bool commandComplete = false;
+     uint32_t start = platform_millis();
+     while ((phase = (SCSI_PHASE)scsiHostPhyGetPhase()) != BUS_FREE)
+     {
+@@ -777,10 +842,11 @@ int scsiInitiatorRunCommand(int target_id,
+         if (phase == MESSAGE_IN)
+         {
+             uint8_t msg = 0;
+-            scsiHostRead(&msg, 1);
++            const auto count = scsiHostRead(&msg, 1);
+ 
+-            if (msg == MSG_COMMAND_COMPLETE)
++            if (msg == MSG_COMMAND_COMPLETE && (!requireFullTransfer || count == 1))
+             {
++                commandComplete = true;
+                 break;
+             }
+         }
+@@ -798,17 +864,28 @@ int scsiInitiatorRunCommand(int target_id,
+         }
+         else if (phase == COMMAND)
+         {
++            if (requireFullTransfer && commandSent)
++            {
++                status = -4;
++                break;
++            }
+             if (send_identify && !identify_sent)
+             {
+                 // Target went straight to COMMAND, it does not use messages
+                 scsiHostPhySetATN(false);
+             }
+-            scsiHostWrite(command, cmdLen);
++            const auto count = scsiHostWrite(command, cmdLen);
++            if (requireFullTransfer && count != cmdLen)
++            {
++                status = -2;
++                break;
++            }
++            commandSent = count == cmdLen;
+         }
+         else if (phase == DATA_IN)
+         {
+             if (returnDataPhase) return 0;
+-            if (bufInLen == 0)
++            if (bufInLen == 0 || (requireFullTransfer && inComplete))
+             {
+                 logmsg("DATA_IN phase but no data to receive!");
+                 status = -3;
+@@ -824,11 +901,12 @@ int scsiInitiatorRunCommand(int target_id,
+                 status = -2;
+                 break;
+             }
++            inComplete = true;
+         }
+         else if (phase == DATA_OUT)
+         {
+             if (returnDataPhase) return 0;
+-            if (bufOutLen == 0)
++            if (bufOutLen == 0 || (requireFullTransfer && outComplete))
+             {
+                 logmsg("DATA_OUT phase but no data to send!");
+                 status = -3;
+@@ -844,12 +922,13 @@ int scsiInitiatorRunCommand(int target_id,
+                 status = -2;
+                 break;
+             }
++            outComplete = true;
+         }
+         else if (phase == STATUS)
+         {
+             uint8_t tmp = -1;
+-            scsiHostRead(&tmp, 1);
+-            status = tmp;
++            const auto count = scsiHostRead(&tmp, 1);
++            status = requireFullTransfer && count != 1 ? -2 : tmp;
+             dbgmsg("------ STATUS: ", tmp);
+         }
+     }
+@@ -857,6 +936,10 @@ int scsiInitiatorRunCommand(int target_id,
+     scsiHostPhySetATN(false);
+     scsiHostWaitBusFree();
+ 
++    if (requireFullTransfer && status == 0 &&
++        (!commandSent || !inComplete || !outComplete || !commandComplete || g_scsiHostPhyReset))
++        return -4;
++
+     return status;
+ }
+ 
+diff --git a/src/BlueSCSI_initiator.h b/src/BlueSCSI_initiator.h
+index fdf36e5..75c4aa4 100644
+--- a/src/BlueSCSI_initiator.h
++++ b/src/BlueSCSI_initiator.h
+@@ -54,14 +54,27 @@ void scsiInitiatorMainLoop();
+ // Get the SCSI ID used by the initiator itself
+ int scsiInitiatorGetOwnID();
+ 
+-// Select target and execute SCSI command
+-// If timeout is non-zero, it is added to the default watchdog timeout.
++/// @brief Select a SCSI target and execute a command.
++/// @param target_id SCSI ID of the target.
++/// @param command Command descriptor block to send.
++/// @param cmdLen Command length in bytes.
++/// @param[out] bufIn Buffer for DATA IN, or nullptr if none is expected.
++/// @param bufInLen Expected number of DATA IN bytes.
++/// @param bufOut Buffer for DATA OUT, or nullptr if none is expected.
++/// @param bufOutLen Number of DATA OUT bytes to send.
++/// @param returnDataPhase Return at the first data phase and leave it to the caller.
++/// @param timeout Time in milliseconds during which this call keeps feeding the watchdog.
++/// @param requireFullTransfer Reject incomplete or repeated command/data phases and require
++///                            COMMAND COMPLETE and no bus reset for a successful status.
++///                            Use with returnDataPhase=false.
++/// @return Target SCSI status, or a negative code for selection, transfer or protocol errors.
+ int scsiInitiatorRunCommand(int target_id,
+                             const uint8_t *command, size_t cmdLen,
+                             uint8_t *bufIn, size_t bufInLen,
+                             const uint8_t *bufOut, size_t bufOutLen,
+                             bool returnDataPhase = false,
+-                            uint32_t timeout = 30000);
++                            uint32_t timeout = 30000,
++                            bool requireFullTransfer = false);
+ 
+ // Detect support of read10 commands.
+ // Returns true if supported.

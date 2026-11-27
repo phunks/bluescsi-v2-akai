@@ -1,0 +1,9 @@
+.DS_Store
+/.idea/
+/.run/
+/.vscode/
+/.direnv/
+/build/
+/cmake-build-*/
+/ext/
+/local-scratch/

@@ -1,0 +1,106 @@
+name: Pico firmware release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pico-firmware-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Pico UF2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Arm GNU Toolchain and just
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o arm-gnu-toolchain.tar.xz \
+            https://developer.arm.com/-/media/Files/downloads/gnu/14.3.rel1/binrel/arm-gnu-toolchain-14.3.rel1-x86_64-arm-none-eabi.tar.xz
+          curl -fsSL --retry 3 -o just.tar.gz \
+            https://github.com/casey/just/releases/download/1.57.0/just-1.57.0-x86_64-unknown-linux-musl.tar.gz
+          sha256sum --check <<'CHECKSUMS'
+          8f6903f8ceb084d9227b9ef991490413014d991874a1e34074443c2a72b14dbd  arm-gnu-toolchain.tar.xz
+          45b548094283cb9739af8f13273b8cddeee869f5b4ef2bb631b1f311cb566155  just.tar.gz
+          CHECKSUMS
+          mkdir -p arm-toolchain firmware-bin
+          tar -xJf arm-gnu-toolchain.tar.xz --strip-components=1 -C arm-toolchain
+          tar -xzf just.tar.gz just
+          install -m 0755 just firmware-bin/
+          printf '%s\n' "$RUNNER_TEMP/arm-toolchain/bin" "$RUNNER_TEMP/firmware-bin" >> "$GITHUB_PATH"
+
+      - name: Build and package firmware
+        shell: bash
+        run: |
+          just build-pico | tee "$RUNNER_TEMP/build-pico.log"
+          uf2=$(tail -n 1 "$RUNNER_TEMP/build-pico.log")
+          test -s "$uf2"
+          deps=$(dirname "$uf2")/_deps
+          package=$(mktemp -d "$RUNNER_TEMP/pico-package.XXXXXX")
+          mkdir -p release "$package/licenses"
+          install -m 0644 "$uf2" "$package/BlueSCSI_AKAI_Pico.uf2"
+          install -m 0644 LICENSE "$package/LICENSE"
+          install -m 0644 ext/bluescsi-v2/lib/SCSI2SD/COPYING "$package/licenses/SCSI2SD-COPYING.txt"
+          install -m 0644 ext/bluescsi-v2/lib/SCSI2SD/gplv3.txt "$package/licenses/SCSI2SD-GPLv3.txt"
+          install -m 0644 ext/pico-sdk/LICENSE.TXT "$package/licenses/Pico-SDK.txt"
+          install -m 0644 ext/pico-sdk/lib/tinyusb/LICENSE "$package/licenses/TinyUSB.txt"
+          install -m 0644 "$deps/sdfat-src/LICENSE.md" "$package/licenses/SdFat.md"
+          install -m 0644 "$deps/cueparser-src/LICENSE.md" "$package/licenses/CUEParser.md"
+          {
+            printf 'Firmware source and build instructions\n\n'
+            printf 'AKAI patch and build scripts: %s/%s/tree/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+            printf 'Run just build-pico from that source checkout.\n'
+            printf 'SdFat uses a moving upstream ref by default. To reproduce this release, check out\n'
+            printf 'the SdFat commit listed below and pass -DFETCHCONTENT_SOURCE_DIR_SDFAT=/absolute/path/to/SdFat\n'
+            printf 'after the upstream BlueSCSI commit argument to just build-pico.\n\n'
+            for checkout in ext/bluescsi-v2 ext/pico-sdk ext/pico-sdk/lib/tinyusb "$deps/sdfat-src" "$deps/cueparser-src"; do
+              remote=$(git -C "$checkout" remote get-url origin)
+              revision=$(git -C "$checkout" rev-parse HEAD)
+              printf '%s/tree/%s\n' "${remote%.git}" "$revision"
+            done
+          } > "$package/SOURCES.txt"
+          archive="$PWD/release/BlueSCSI_AKAI_Pico.zip"
+          rm -f "$archive"
+          (cd "$package" && zip -q -r "$archive" BlueSCSI_AKAI_Pico.uf2 LICENSE SOURCES.txt licenses)
+          unzip -tq "$archive"
+
+      - name: Upload firmware ZIP artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: release/BlueSCSI_AKAI_Pico.zip
+          archive: false
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: BlueSCSI_AKAI_Pico.zip
+          path: release
+          skip-decompress: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        with:
+          files: release/BlueSCSI_AKAI_Pico.zip
+          fail_on_unmatched_files: true
