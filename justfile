@@ -120,9 +120,20 @@ setup-pico-sdk:
     fi
     git -C "$checkout" checkout --detach "$rev"
     git -C "$checkout" submodule update --init --recursive --depth 1
-    mv -n "$checkout" "$(dirname "$sdk")/"
-    if [[ -e "$checkout" ]]; then
-        echo "Pico SDK path appeared during setup: $sdk; retry setup." >&2
+    # GNU mv can name the exact destination. On macOS, use its parent so an
+    # existing directory is not interpreted as a place to put the checkout.
+    move_status=0
+    if [[ "$(uname -s)" == Linux ]]; then
+        mv -nT -- "$checkout" "$sdk" || move_status=$?
+    else
+        mv -n -- "$checkout" "$(dirname "$sdk")/" || move_status=$?
+    fi
+    if [[ -e "$checkout" || "$move_status" -ne 0 ]]; then
+        if [[ -e "$sdk" || -L "$sdk" ]]; then
+            echo "Pico SDK path appeared during setup: $sdk; leaving it unchanged. Retry setup." >&2
+        else
+            echo "Could not move the Pico SDK checkout from $checkout to $sdk (mv exit $move_status)." >&2
+        fi
         exit 1
     fi
     echo "Pico SDK ready: $sdk"
