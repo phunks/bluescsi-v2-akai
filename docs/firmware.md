@@ -1,4 +1,5 @@
 # BlueSCSI v2 AKAI Firmware
+[View source on GitHub](https://github.com/phunks/bluescsi-v2-akai)
 
 This experimental firmware turns a BlueSCSI v2 into a SCSI initiator for an AKAI sampler. A host sends commands over USB CDC; the firmware translates them into AKAI SysEx exchanges over SCSI and returns the results to the host. It is distributed as a patch against a pinned upstream BlueSCSI revision, not as a fork containing the full source tree.
 
