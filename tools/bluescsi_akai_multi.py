@@ -118,7 +118,7 @@ def midi(*args):
     return result.stdout
 
 
-def assign_program(fd, target, name, destination=None, *, apply=False, via_scsi=False):
+def assign_program(fd, target, name, destination=None, *, apply=False, via_scsi=False, empty_only=False):
     encoded = encode_name(name)
     if not 0 <= target < 16:
         raise ValueError("Part index must be in 0–15")
@@ -137,6 +137,8 @@ def assign_program(fd, target, name, destination=None, *, apply=False, via_scsi=
     if number > 127 or programs.count(number) != 1:
         raise ValueError("Target requires a unique MIDI Program number in 0–127; no Programs were renumbered")
     parts = [read_block(fd, i) for i in range(16)]
+    if empty_only and parts[target][3:15] != b"\x0a" * 12:
+        raise ValueError("Target Part is no longer empty; refusing to overwrite its assignment")
     channel = parts[target][0x10]
     channels = [part[0x10] for part in parts]
     if channel > 15 or any(i != target and (ch == 255 or min(ch, 15) == channel) for i, ch in enumerate(channels)):

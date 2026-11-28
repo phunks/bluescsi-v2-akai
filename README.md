@@ -33,6 +33,8 @@ If the same patch is already applied, the recipe reuses the clone. If it finds o
 | S3200XL | Mid-1990s | XL series; later DSP generation | Large graphic LCD; the XL counterpart to the original S3200, not the same sampler. | Likely candidate; untested |
 | CD3000XL | Mid-1990s | XL series | Rack sampler with a built-in CD-ROM drive. | Tested |
 
+Tried another sampler, OS version, or BlueSCSI setup? [Please share your hardware test results](docs/bluescsi-akai-roundtrip.md#verified-hardware-runs), even if only some stages ran or passed.
+
 Some listeners describe the original S3200 as fuller or rougher and the S3200XL as cleaner. Those are subjective impressions, not compatibility criteria. When buying either used, check the display backlight, power supply, and installed options; also account for the weight of the rack unit.
 
 ## Build
@@ -315,6 +317,8 @@ Without `--apply`, the CLI reads the current settings and shows the proposed cha
 Changes to multiple fields are not a single transaction. If an error occurs, earlier accepted changes may remain. The CLI does not retry or restore automatically; check the state on the sampler or with `SDAT`.
 
 ## Read and write settings on AKAI hardware
+
+Use the [hardware write suite](docs/bluescsi-akai-roundtrip.md#compare-samplers-with-the-same-write-suite) to run the same real-device tests on different sampler models with a single command. Its seven standard stages passed on **S2000 OS 1.02** and **CD3000XL OS 1.52**. See the guide for what the suite leaves in RAM and which features are outside that result.
 
 See the [hardware round-trip test guide](docs/bluescsi-akai-roundtrip.md). The Python 3 CLI in `tools/` uses only the standard library. It reads Samples, Programs, and Keygroups over USB CDC; `suite --sample ROUNDTRIP --apply` verifies settings writes and readback on disposable data. Omitting `--apply` makes it read-only. Use the [compatibility table above](#akai-sampler-compatibility) for the confirmed hardware test scope; older model labels in the round-trip notes are not additional compatibility evidence.
 

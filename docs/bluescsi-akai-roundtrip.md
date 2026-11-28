@@ -2,6 +2,48 @@
 
 This guide targets the S2000 and S3000XL. You can also select the CD3000XL for comparison. The `--model` and `--os-version` options record the values you checked on the sampler; they do not detect them automatically.
 
+## Compare samplers with the same write suite
+
+Use `tools/bluescsi_akai_hardware_suite.py` to run the same stages on a CD3000XL and an S2000. For a meaningful comparison, keep the UF2, `[SCSI]` flags, and suite options the same; change the port, model and displayed OS version as needed.
+
+### Verified hardware runs
+
+| Sampler | OS | Result with `--apply` |
+| --- | --- | --- |
+| S2000 | 1.02 | All seven standard stages passed (`summary.complete: true`). |
+| CD3000XL | 1.52 | All seven standard stages passed (`summary.complete: true`). |
+
+Both successful runs changed and restored the existing Program assignment on Part 1 via SCSI. These results do not establish support for assigning a Program to an empty Part: a separate CD3000XL run created the test Program but Part 2 remained empty after the SCSI Program Change.
+
+**Tried a different sampler, OS version, or BlueSCSI setup?** Please share your results in [GitHub Issues](https://github.com/phunks/bluescsi-v2-akai/issues/new). Include the sampler model, OS version shown on the front panel, BlueSCSI board model and firmware build, and the suite options you used. Passes, failures, and partial runs are all useful. Paste the JSONL `summary` and any relevant error lines if available; redact local paths and serial device names before posting.
+
+### Run the suite
+
+Before running, back up RAM, close other clients, and select **Multi** mode on the sampler. Use a resident one-Keygroup Program as a read-only template and disposable Multi data. By default, Program assignment auto-selects a Part with a restorable assignment (unique MIDI Program number and unshared MIDI channel). If none exists, it assigns a fresh Program to an empty Part with an unshared MIDI channel and **leaves that assignment and Program in RAM**; it never overwrites an assignment it cannot restore. By default the pitch test uses Part 1. Pass `--multi-part` to restrict both tests to a specific Part. Enable the write capabilities in `bluescsi-akai.example.ini` for the stages below; output/FX flags are only needed for optional routing tests.
+
+```sh
+# Run from the repository root. Set PORT and use the OS displayed on the connected unit.
+SUITE="$PWD/tools/bluescsi_akai_hardware_suite.py"
+python3 "$SUITE" "$PORT" --model CD3000XL --os-version 1.52 --apply
+python3 "$SUITE" "$PORT" --model S2000 --os-version 1.02 --apply
+```
+
+Run only the line for the connected model. With `--apply`, the suite waits for you to select **Multi** on the front panel and type `MULTI` in an interactive terminal before opening the serial port. It cannot detect the panel mode. Enter alone or Ctrl-C cancels without connecting; piped input is not accepted. Omit `--apply` for a read-only preflight without confirmation; the rename and link stages need fixtures created during an applied run and are `not-run` in preflight. If no eligible assignment Part is found, the report lists the rejected Parts and reasons, marks assignment `not-run`, and continues with the other stages. The command still exits nonzero to indicate incomplete coverage.
+
+The stages cover:
+
+- Multi Program assignment via SCSI: restore the original assignment and delete the temporary Program when possible, otherwise verify and retain the new empty-Part assignment (`multi-fixture-retained`).
+- Program lifecycle: create, append and edit a Keygroup, rename, and delete the disposable Program.
+- Global Program Change channel and coarse/fine tuning: change, read back, and restore the original block. The recovery backup is saved before writing.
+- `provision-suite`: mono Bulk upload with PCM comparison, Sample settings, Program/Keygroup/Zone settings, and Multi Part pitch write/readback/restore.
+- Two-channel Bulk upload with SDS PCM verification, unassigned Sample rename and rename-back with PCM checks, and stereo pointer set/clear using two Zones of the new Program.
+
+### Interpret the report and clean up
+
+The printed report path contains a JSONL log with model, OS and a per-stage status (`pass`, `fail`, `preflight-ok`, or `not-run`). `summary.complete: true` means every stage in the applied run passed, not that every firmware feature was tested. A failure stops subsequent stages; inspect the log and sampler RAM before retrying. The provisioned Program and three Samples stay in RAM. A new assignment to an empty Part also leaves its test Program in RAM. Remove the test fixtures manually before reusing the same `--prefix`, or select a new unused prefix.
+
+**Outside the standard suite:** Sample deletion, standalone Keygroup deletion, RAM exhaustion, transfer interruption, external MIDI input, and audible playback. No external MIDI interface is required: the Multi assignment stage uses SCSI and verifies the result by readback, not by listening. Individual Part output/FX tests require explicitly passing `--multi-routing` / `--multi-fx` and matching hardware; neither option was used in the verified runs above. Program and Multi-header FX are outside the suite.
+
 ## Setup and read-only checks
 
 - Save the sampler's data and close your DAW, VST, and any other applications using the serial port. Do not edit, create, or delete RAM objects on the sampler during a test.

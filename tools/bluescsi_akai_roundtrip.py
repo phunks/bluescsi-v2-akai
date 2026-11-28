@@ -612,7 +612,11 @@ def run_multi_steps(fd, record, plan):
            restored=True, other_parts_unchanged=True, audio_verified=False)
 
 
-def provision_multi_assignment(fd, record, part=None, *, apply):
+class NoRestorablePart(ValueError):
+    """Multi assignment was rejected before any writes."""
+
+
+def provision_multi_assignment(fd, record, part=None, *, apply, allow_empty=False):
     for command, expected in ((b"MULTICAPS", b"AKAI-MULTI-READ-1"), (b"MASGCAPS", b"AKAI-MULTI-ASSIGN-1"),
                               (b"PDELCAPS", b"AKAI-PDEL-1")):
         multi.require_cap(fd, command, expected)
@@ -631,21 +635,39 @@ def provision_multi_assignment(fd, record, part=None, *, apply):
     used_names = set(names) | {multi.decode_name(baseline[i][3:15]) for i in range(16)}
     name = next(f"BS RT {i:03d}" for i in range(1000) if f"BS RT {i:03d}" not in used_names)
     selected = None
+    empty_part = None
+    rejected = []
     for i in (range(16) if part is None else (part - 1,)):
         original = multi.decode_name(baseline[i][3:15])
         ch = baseline[i][0x10]
-        if (original in headers and headers[original][15] < 128 and numbers[headers[original][15]] == 1
-                and ch < 16 and not any(j != i and (baseline[j][0x10] == 255 or min(baseline[j][0x10], 15) == ch)
-                                       for j in range(16))):
+        reasons = []
+        if original not in headers:
+            reasons.append("assigned Program is empty or not resident")
+        elif headers[original][15] >= 128 or numbers[headers[original][15]] != 1:
+            reasons.append("assigned Program has no unique MIDI Program number in 0–127")
+        if ch >= 16:
+            reasons.append("Part has no dedicated MIDI channel")
+        elif any(j != i and (baseline[j][0x10] == 255 or min(baseline[j][0x10], 15) == ch) for j in range(16)):
+            reasons.append("MIDI channel is shared with another Part or an Omni Part")
+        elif allow_empty and empty_part is None and baseline[i][3:15] == b"\x0a" * 12:
+            empty_part = i
+        if not reasons:
             selected = i
             break
+        rejected.append(dict(part=i + 1, program=original, channel_raw=ch, reasons=reasons))
+    retain_assignment = selected is None and empty_part is not None
+    if retain_assignment:
+        selected = empty_part
     if selected is None:
-        raise ValueError("No restorable Part: need an assigned resident Program with a unique MIDI Program number and an unshared channel; empty Parts cannot be restored")
+        record("multi-fixture-no-restorable-part", requested_part=part, rejected=rejected)
+        raise NoRestorablePart("No eligible Part: need a restorable assignment or an empty Part with an unshared MIDI channel"
+                               if allow_empty else "No restorable Part: need an assigned resident Program with a unique MIDI Program number and an unshared channel; empty Parts cannot be restored")
     restore = multi.decode_name(baseline[selected][3:15])
     program_operation(fd, "create", name, template, midi_number=number)
     record("multi-fixture-plan", part=selected+1, temporary_program=name, template=template,
            channel_raw=baseline[selected][0x10], midi_program_raw=number,
-           restore_program=restore, restore_midi_program_raw=headers[restore][15], programs_before=names,
+           restore_program=restore or None, restore_midi_program_raw=headers[restore][15] if restore else None,
+           retain_assignment=retain_assignment, programs_before=names,
            before_hex={str(i): raw.hex() for i, raw in baseline.items()})
     if not apply:
         return
@@ -684,6 +706,22 @@ def provision_multi_assignment(fd, record, part=None, *, apply):
 
     check_multi()
     record("multi-fixture-create-intent", program=name)
+    if retain_assignment:
+        try:
+            program_operation(fd, "create", name, template, apply=True, midi_number=number)
+            check_multi()
+            record("multi-assign-intent", part=selected+1, action="assign-empty", program=name,
+                   channel_raw=baseline[selected][0x10], transport="scsi")
+            result = multi.assign_program(fd, selected, name, via_scsi=True, apply=True, empty_only=True)
+            if not result["applied"] or not check_multi(permit_fixture=True):
+                raise ValueError("New Part assignment did not verify")
+            if Counter(multi.program_list(fd)) != Counter([*names, name]):
+                raise ValueError("Resident Program inventory changed during assignment")
+            record("multi-assign-verified", action="assign-empty", **result)
+        except (OSError, ValueError, termios.error, KeyboardInterrupt) as exc:
+            raise ValueError(f"New assignment not verified: {exc}. Inspect Multi Part {selected+1} and RAM for {name!r}; no automatic cleanup sent") from exc
+        record("multi-fixture-retained", part=selected+1, program=name, restored=False, other_parts_unchanged=True)
+        return
     try:
         program_operation(fd, "create", name, template, apply=True, midi_number=number)
         check_multi()

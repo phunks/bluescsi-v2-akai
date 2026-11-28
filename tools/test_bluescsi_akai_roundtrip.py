@@ -909,6 +909,44 @@ class MultiSuiteTest(unittest.TestCase):
                                                   restored=True, temporary_program_removed=True)
                     self.assertEqual("BS RT 000" in names, outcome == "failed-restore")
 
+    def test_assignment_falls_back_to_empty_part_without_overwriting_or_deleting(self):
+        for apply in (False, True):
+            with self.subTest(apply=apply):
+                names = ["ORIGINAL", "DUPLICATE"]
+                block = bytearray(192)
+                block[42] = 1  # Both resident Programs have Program number 0.
+                parts = {i: bytes(3) + b"\x0a" * 12 + bytes((0, i)) + bytes(175) for i in range(16)}
+                parts[rt.multi.HEADER] = bytes(32)
+                parts[0] = parts[0][:3] + rt.multi.encode_name(names[0]) + parts[0][15:]
+                original = parts[0]
+                record = Mock()
+
+                def create(fd, operation, name, template, *, apply=False, midi_number=None):
+                    self.assertEqual((operation, name, template, midi_number), ("create", "BS RT 000", "ORIGINAL", 1))
+                    if apply:
+                        names.append(name)
+
+                def assign(fd, index, name, *, via_scsi, apply, empty_only):
+                    self.assertEqual((index, name, via_scsi, apply, empty_only), (1, "BS RT 000", True, True, True))
+                    parts[index] = parts[index][:3] + rt.multi.encode_name(name) + parts[index][15:]
+                    return {"applied": True}
+
+                with patch.object(rt.multi, "require_cap"), patch.object(rt.multi, "program_list", side_effect=lambda fd: names.copy()), \
+                        patch.object(rt.multi, "program_header", return_value=block), \
+                        patch.object(rt.multi, "read_block", side_effect=lambda fd, i: parts[i]), \
+                        patch.object(rt, "program_operation", side_effect=create) as ops, \
+                        patch.object(rt.multi, "assign_program", side_effect=assign) as assignment:
+                    rt.provision_multi_assignment(1, record, apply=apply, allow_empty=True)
+                self.assertEqual(parts[0], original)
+                self.assertEqual("BS RT 000" in names, apply)
+                self.assertEqual(ops.call_count, 2 if apply else 1)
+                self.assertEqual(assignment.call_count, int(apply))
+                if apply:
+                    record.assert_called_with("multi-fixture-retained", part=2, program="BS RT 000",
+                                              restored=False, other_parts_unchanged=True)
+                else:
+                    self.assertTrue(record.call_args.kwargs["retain_assignment"])
+
     def test_multi_plan_and_verified_restore_with_independent_readback(self):
         from test_bluescsi_akai_multi import frame
 
