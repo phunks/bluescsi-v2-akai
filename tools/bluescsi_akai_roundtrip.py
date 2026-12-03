@@ -8,13 +8,18 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from statistics import median
 import subprocess
 import sys
 import termios
 import tempfile
+from time import perf_counter
 import wave
 
-from bluescsi_akai_info import parse_sample, parse_status
+from bluescsi_akai_bulk import (BINARY_8K_CAP, BINARY_8K_FRAMES, BINARY_CAP, STREAM_4K_CAP, STREAM_CAP,
+                               READ_CDB_CAP, STREAM_EARLY_CAP, STREAM_WIDE_CAP, read_binary_block, read_binary_stream,
+                               read_scsi_pcm, upload_windows)
+from bluescsi_akai_info import parse_sample, parse_status, read_firmware_version, report_os_version
 from bluescsi_akai_fields import FIELDS, OBSERVATION_FIELDS, field_bytes
 from bluescsi_akai_list import encode_name, list_samples, query, read_line, serial_port, write_line
 import bluescsi_akai_multi as multi
@@ -156,11 +161,15 @@ def pcm(fd, index, frames):
     return bytes(data)
 
 
-def bulk_pcm(fd, index, frames):
+def bulk_pcm(fd, index, frames, *, binary=False, binary_8k=False):
+    if binary_8k and not binary:
+        raise ValueError("8 KiB Bulk reads require binary mode")
+    block_frames = BINARY_8K_FRAMES if binary_8k else BULK_READ_FRAMES
     data = bytearray()
-    for offset in range(0, frames, BULK_READ_FRAMES):
-        count = min(BULK_READ_FRAMES, frames - offset)
-        block = exchange(fd, f"BPCM {index:02x}{offset:08x}{count:04x}".encode())
+    for offset in range(0, frames, block_frames):
+        count = min(block_frames, frames - offset)
+        block = (read_binary_block(fd, index, offset, count) if binary else
+                 exchange(fd, f"BPCM {index:02x}{offset:08x}{count:04x}".encode()))
         if len(block) != count * 2:
             raise ValueError(f"Wrong Bulk PCM byte count at frame {offset}")
         data.extend(block)
@@ -961,6 +970,126 @@ def bulk_upload_fixture(fd, slot, name_bytes, rate, data, record):
         record("bulk-upload-block-verified", index=slot, frame_offset=offset // 2, reply=reply.decode())
 
 
+def bulk_speed(fd, caps, name, record, wav_fixture, *, apply, queued=False, binary=False, binary_8k=False, stream=False):
+    binary = binary or binary_8k or stream
+    require_caps(caps, "INFOCAPS", "BULKUPLOADCAPS")
+    require_bulk_read(caps)
+    if queued and caps.get("BULKQCAPS") != b"AKAI-BULK-QUEUE-1":
+        raise ValueError("Queued Bulk upload requires AKAI-BULK-QUEUE-1")
+    if binary and caps.get("BULKBCAPS") != BINARY_CAP:
+        raise ValueError("Binary Bulk requires AKAI-BULK-BINARY-1")
+    if binary_8k and caps.get("BPR8CAPS") != BINARY_8K_CAP:
+        raise ValueError("8 KiB binary Bulk read requires AKAI-BULK-READ-8K-1")
+    if stream and caps.get("BPSRCAPS") != STREAM_CAP:
+        raise ValueError("Streaming Bulk read requires AKAI-BULK-STREAM-1")
+    encoded = encode_name(name)
+    rate, data = wav_fixture
+    frames = len(data) // 2
+    before = list_samples(fd)
+    slot = len(before)
+    if slot > 255 or name.casefold() in {resident.casefold() for resident in before}:
+        raise ValueError("Sample name already exists or append index is outside 0–255")
+    status = parse_status(exchange(fd, b"STAT"))
+    if (status["free_header_blocks"] or 0) < 1 or (status["free_ram_bytes"] or 0) < len(data):
+        raise ValueError(f"Need verified free RAM of at least {len(data)} bytes and one free header block")
+    if list_samples(fd) != before or exchange(fd, f"SDAT {slot:04x}".encode()) != NO_HEADER:
+        raise ValueError("Cannot verify the list and vacant append slot; nothing written")
+    record("bulk-speed-plan", sample=name, index=slot, frames=frames, bytes=len(data), sample_rate_hz=rate,
+           queued_upload=queued or binary, binary=binary,
+           stream_download=stream, download_block_bytes=2 * (BINARY_8K_FRAMES if binary_8k or stream else BULK_READ_FRAMES))
+    if not apply:
+        return
+
+    if list_samples(fd) != before or exchange(fd, f"SDAT {slot:04x}".encode()) != NO_HEADER:
+        raise ValueError("Resident data changed after preflight; nothing written")
+
+    def report(direction, seconds):
+        kib_per_second = len(data) / 1024 / seconds
+        record(f"bulk-speed-{direction}", bytes=len(data), seconds=seconds, kib_per_second=kib_per_second)
+        print(f"Bulk {direction}: {len(data)} PCM bytes in {seconds:.3f} s = {kib_per_second:.2f} KiB/s", flush=True)
+
+    start = perf_counter()
+    if queued or binary:
+        upload_windows(fd, slot, encoded, rate, data, binary=binary)
+    else:
+        bulk_upload_fixture(fd, slot, encoded, rate, data, lambda *_args, **_fields: None)
+    report("upload", perf_counter() - start)
+
+    snapshot = sample_snapshot(fd, name)
+    names, index, header, info = snapshot
+    if (names != before + [name] or index != slot or len(header) != 192 or header[3:15] != encoded
+            or (info["frames"], info["sample_rate_hz"]) != (frames, rate)):
+        raise ValueError("LIST or SDAT did not match the planned upload; inspect sampler RAM before retrying")
+    start = perf_counter()
+    received = (read_binary_stream(fd, slot, 0, frames) if stream else
+                bulk_pcm(fd, slot, frames, binary=binary, binary_8k=binary_8k))
+    seconds = perf_counter() - start
+    if sample_snapshot(fd, name) != snapshot:
+        raise ValueError("Resident sample list or header changed during Bulk receive")
+    if received != data:
+        frame = next(i // 2 for i, (a, b) in enumerate(zip(received, data)) if a != b)
+        raise ValueError(f"Bulk PCM differs from the WAV at frame {frame}; inspect sampler RAM before retrying")
+    report("download", seconds)
+    record("bulk-speed-pass", sample=name, pcm_sha256=hashlib.sha256(data).hexdigest())
+
+
+def bulk_stream_ab(fd, caps, name, record, wav_fixture, *, wide=False, early=False, cdb=False):
+    require_caps(caps, "INFOCAPS")
+    comparison = ("BPSRWCAPS", STREAM_WIDE_CAP) if wide else ("BPSRCAPS", STREAM_CAP)
+    required = (("BPSRWCAPS", STREAM_WIDE_CAP), ("BPSRECAPS", STREAM_EARLY_CAP)) if early else (
+        comparison, ("BPSR4CAPS", STREAM_4K_CAP))
+    if cdb:
+        required = (("BPSRECAPS", STREAM_EARLY_CAP), ("CDBCAPS", READ_CDB_CAP))
+    for key, expected in required:
+        if caps.get(key) != expected:
+            raise ValueError(f"{key} requires {expected.decode()}; got {caps.get(key)!r}")
+    rate, data = wav_fixture
+    frames = len(data) // 2
+    snapshot = sample_snapshot(fd, name)
+    _, index, _, info = snapshot
+    if (info["frames"], info["sample_rate_hz"]) != (frames, rate):
+        raise ValueError("Resident sample frame count or sample rate differs from the reference WAV")
+    digest = hashlib.sha256(data).hexdigest()
+    record("bulk-stream-ab-plan", sample=name, index=index, frames=frames, bytes=len(data), pcm_sha256=digest)
+    labels = ("early", "cdb") if cdb else ("window", "early") if early else (8, 16) if wide else (2, 4)
+    results = {label: [] for label in labels}
+    for trial in range(1, 6):
+        for label, speeds in results.items():
+            options = {"scsi_4k": wide or label == 4}
+            if wide:
+                options["wide"] = label == 16
+            if early or cdb:
+                options = {"wide": True, "early": label == "early"}
+            start = perf_counter()
+            received = (read_scsi_pcm(fd, index, 0, frames) if label == "cdb" else
+                        read_binary_stream(fd, index, 0, frames, **options))
+            seconds = perf_counter() - start
+            if received != data:
+                raise ValueError(f"{label}{'' if early or cdb else ' KiB'} trial {trial}: streamed PCM differs from reference WAV")
+            if sample_snapshot(fd, name) != snapshot:
+                raise ValueError("Resident sample list or header changed during streaming")
+            kib_per_second = len(data) / 1024 / seconds
+            speeds.append(kib_per_second)
+            sizes = {"block_bytes": 4096 if wide or early or cdb else label * 1024}
+            if early or cdb:
+                sizes.update(window_bytes=16384, delivery=label)
+            elif wide:
+                sizes["window_bytes"] = label * 1024
+            record("bulk-stream-ab-run", **sizes, trial=trial, seconds=seconds,
+                   kib_per_second=kib_per_second, pcm_sha256=digest)
+    baseline, experiment = (median(speeds) for speeds in results.values())
+    suffix = "" if early or cdb else "k"
+    summary = {f"median_{label}{suffix}_kib_per_second": speed for label, speed in zip(labels, (baseline, experiment))}
+    if early or cdb:
+        summary["comparison"] = "delivery"
+    elif wide:
+        summary["comparison"] = "window_bytes"
+    record("bulk-stream-ab-pass", **summary, speedup=experiment / baseline, pcm_sha256=digest)
+    unit = "" if early or cdb else " KiB"
+    print(f"Bulk stream medians (5 each, PCM verified): {labels[0]}{unit} {baseline:.2f} KiB/s, "
+          f"{labels[1]}{unit} {experiment:.2f} KiB/s ({experiment / baseline:.2f}×)", flush=True)
+
+
 def provision(fd, caps, args, record, wav_fixture):
     require_caps(caps, *CAPS, *FIXTURE_CAPS)
     require_xset(caps)
@@ -1220,6 +1349,23 @@ def run(fd, args, record, expected_pcm):
         keys = (*CAPS, "XSETCAPS", "BULKREADCAPS")
     if args.mode == "bulk-read":
         keys = ("INFOCAPS", "PCMCAPS", "BULKREADCAPS")
+    if args.mode == "bulk-stream-ab":
+        record("firmware", **read_firmware_version(fd))
+        keys = ("INFOCAPS", "BPSR4CAPS", "BPSRWCAPS" if args.wide else "BPSRCAPS")
+        if args.early:
+            keys = ("INFOCAPS", "BPSRWCAPS", "BPSRECAPS")
+        if args.cdb:
+            keys = ("INFOCAPS", "BPSRECAPS", "CDBCAPS")
+    if args.mode == "bulk-speed":
+        keys = ("INFOCAPS", "BULKUPLOADCAPS", "BULKREADCAPS")
+        if getattr(args, "queued", False):
+            keys += ("BULKQCAPS",)
+        if args.binary or args.binary_8k or args.stream:
+            keys += ("BULKBCAPS",)
+        if args.binary_8k:
+            keys += ("BPR8CAPS",)
+        if args.stream:
+            keys += ("BPSRCAPS",)
     if args.mode == "xset-suite":
         keys = ("INFOCAPS", "PCMCAPS", "XSETCAPS")
     if args.mode == "multi-assignment":
@@ -1236,6 +1382,12 @@ def run(fd, args, record, expected_pcm):
         provision(fd, caps, args, record, expected_pcm)
     elif args.mode == "bulk-read":
         compare_bulk_read(fd, caps, args.sample, record)
+    elif args.mode == "bulk-stream-ab":
+        bulk_stream_ab(fd, caps, args.sample, record, expected_pcm, wide=args.wide, early=args.early, cdb=args.cdb)
+    elif args.mode == "bulk-speed":
+        bulk_speed(fd, caps, args.sample, record, expected_pcm, apply=args.apply,
+                   queued=getattr(args, "queued", False), binary=getattr(args, "binary", False),
+                   binary_8k=args.binary_8k, stream=args.stream)
     elif args.mode == "xset-suite":
         xset_suite(fd, caps, args.sample, record, apply=args.apply)
     elif args.mode == "suite":
@@ -1286,7 +1438,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port", help="BlueSCSI CDC device (e.g. /dev/cu.usbmodem1234561)")
     parser.add_argument("--model", required=True, choices=("S2000", "S3000XL", "CD3000XL"))
-    parser.add_argument("--os-version", required=True, help="Sampler OS version as displayed on the unit")
+    parser.add_argument("--os-version", help="Override the OS version recorded from STAT")
     parser.add_argument("--report", type=Path, help="New JSON Lines report; defaults to /tmp for multi-assignment only")
     modes = parser.add_subparsers(dest="mode", required=True)
     baseline = modes.add_parser("baseline", help="Read-only capabilities, names, status and optional headers")
@@ -1295,6 +1447,22 @@ def main():
     modes.add_parser("scan", help="Read all addressable resident sample, program and keygroup headers")
     bulk_read = modes.add_parser("bulk-read", help="Read a sample through Bulk and SDS and compare every PCM byte")
     bulk_read.add_argument("--sample", required=True, help="Exact resident sample name")
+    stream_ab = modes.add_parser("bulk-stream-ab", help="Compare 2/4 KiB SCSI streaming reads (no sampler writes)")
+    stream_ab.add_argument("--sample", required=True, help="Exact resident sample name")
+    stream_ab.add_argument("--wav", type=Path, required=True, help="Reference mono 16-bit PCM WAV")
+    stream_comparison = stream_ab.add_mutually_exclusive_group()
+    stream_comparison.add_argument("--wide", action="store_true", help="Compare 8/16 KiB windows with 4 KiB SCSI commands in both modes")
+    stream_comparison.add_argument("--early", action="store_true", help="Compare whole-window versus early 4 KiB delivery with the same SCSI commands")
+    stream_comparison.add_argument("--cdb", action="store_true", help="Compare BPSRE and PC-issued read CDBs with the same SCSI sizes")
+    speed = modes.add_parser("bulk-speed", help="Time a Bulk WAV upload and verify a timed Bulk download")
+    speed.add_argument("--wav", type=Path, default=Path(__file__).resolve().parents[1] / "tests" / "sine_mono_22050.wav",
+                       help="Mono 16-bit PCM WAV (default: bundled sine_mono_22050.wav)")
+    speed.add_argument("--sample", default="BULK SPEED", help="Unused RAM Sample name (default: BULK SPEED)")
+    speed_transport = speed.add_mutually_exclusive_group()
+    speed_transport.add_argument("--queued", action="store_true", help="Pipeline two hex upload blocks per reply")
+    speed_transport.add_argument("--binary", action="store_true", help="Pipeline binary upload and use binary download")
+    speed_transport.add_argument("--binary-8k", action="store_true", help="Binary transfer with up to 8 KiB per download request")
+    speed_transport.add_argument("--stream", action="store_true", help="Binary transfer with pipelined download")
     xset = modes.add_parser("xset-suite", help="Probe sample settings and firmware loop bounds via XSET")
     xset.add_argument("--sample", required=True, help="Exact disposable unpaired sample name with all loops off")
     samples = modes.add_parser("sample", help="Trim, set Loop 1, clear it, restore bounds and compare PCM")
@@ -1339,7 +1507,7 @@ def main():
     for subparser in (settings, assign, all_tests):
         subparser.add_argument("--program", default=WORK_NAME, help="Exact resident Program name (default VST WORK)")
         subparser.add_argument("--keygroup", type=int, default=0, metavar="INDEX", help="0-based Keygroup index (default 0)")
-    for subparser in (samples, all_tests, fixture, clear, assign, settings, xset, multi_assignment):
+    for subparser in (samples, all_tests, fixture, clear, assign, settings, xset, multi_assignment, speed):
         subparser.add_argument("--apply", action="store_true", help="Permit writes to the disposable target")
     parser.set_defaults(apply=False, sample=None, program=None, reference_wav=None)
     settings.set_defaults(program=WORK_NAME)
@@ -1375,6 +1543,8 @@ def main():
     try:
         if args.mode == "provision-suite":
             expected_pcm = load_fixture(args.wav, args.channel)
+        elif args.mode in ("bulk-speed", "bulk-stream-ab"):
+            expected_pcm = load_fixture(args.wav, None)
         elif args.reference_wav and args.apply:
             with wave.open(str(args.reference_wav), "rb") as wav:
                 if (wav.getnchannels(), wav.getsampwidth()) != (1, 2) or not 64 <= wav.getnframes() <= MAX_SAMPLE_FRAMES:
@@ -1390,17 +1560,21 @@ def main():
                 report.flush()
                 os.fsync(report.fileno())
 
-            record("start", model=args.model, os_version=args.os_version, port=args.port,
-                   mode=args.mode, apply=args.apply)
+            message = None
             if args.mode == "multi-assignment" or (args.mode == "suite" and args.multi_program is not None):
                 message = ("Before applying, select Multi mode on the sampler's front panel. "
                            "Do not change the Part's Program manually. This tool cannot detect the panel mode.")
                 print(message, file=sys.stderr, flush=True)
-                record("multi-mode-required", message=message)
-            if args.mode == "provision-suite":
-                record("fixture-wav", path=str(args.wav), channel=args.channel)
             try:
                 with serial_port(args.port) as fd:
+                    record("start", model=args.model, port=args.port, mode=args.mode, apply=args.apply,
+                           **report_os_version(fd, args.os_version))
+                    if message:
+                        record("multi-mode-required", message=message)
+                    if args.mode == "provision-suite":
+                        record("fixture-wav", path=str(args.wav), channel=args.channel)
+                    elif args.mode in ("bulk-speed", "bulk-stream-ab"):
+                        record("fixture-wav", path=str(args.wav))
                     run(fd, args, record, expected_pcm)
             except (OSError, ValueError, termios.error, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
                 record("error", message=str(error) or "Interrupted; inspect sampler before retrying")

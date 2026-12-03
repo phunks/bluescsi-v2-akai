@@ -22,12 +22,12 @@ def stereo_names(path, base=None):
     return tuple((name, encode_name(name)) for name in (base + "-L", base + "-R"))
 
 
-def read_wav(path, required_channels):
+def read_wav(path, required_channels, *, rates=(22050, 44100)):
     with wave.open(str(path), "rb") as wav:
         channels, width, rate, frames, *_ = wav.getparams()
-        if channels != required_channels or width != 2 or rate not in (22050, 44100) or not 1 <= frames <= 0xffffff:
+        if channels != required_channels or width != 2 or rate not in rates or not 1 <= frames <= 0xffffff:
             layout = "stereo" if required_channels == 2 else "mono"
-            raise ValueError(f"Use {layout} 16-bit PCM WAV at 22050 or 44100 Hz, with 1–16777215 frames")
+            raise ValueError(f"Use {layout} 16-bit PCM WAV at {' or '.join(map(str, rates))} Hz, with 1–16777215 frames")
         data = wav.readframes(frames)
         if len(data) != channels * width * frames:
             raise ValueError(f"Truncated WAV: {path}")

@@ -11,6 +11,7 @@ import termios
 import wave
 
 import bluescsi_akai_global as global_settings
+from bluescsi_akai_info import report_os_version
 from bluescsi_akai_list import encode_name, serial_port
 from bluescsi_akai_program_ops import lifecycle, program_index, program_list, require_cap
 import bluescsi_akai_roundtrip as roundtrip
@@ -155,7 +156,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port", help="BlueSCSI USB CDC serial port")
     parser.add_argument("--model", choices=MODELS, required=True)
-    parser.add_argument("--os-version", required=True, help="OS as displayed on the sampler")
+    parser.add_argument("--os-version", help="Override the OS version recorded from STAT")
     parser.add_argument("--multi-part", type=int, choices=range(1, 17),
                         help="Disposable Part for both tests (default: auto-select for assignment, Part 1 for pitch)")
     parser.add_argument("--template", help="Resident one-Keygroup Program to use as a read-only template")
@@ -186,11 +187,11 @@ def main(argv=None):
                 report.flush()
                 os.fsync(report.fileno())
 
-            record("start", **vars(args))
-            if args.apply:
-                record("multi-mode-confirmed", source="operator")
             try:
                 with serial_port(args.port) as fd:
+                    record("start", **{**vars(args), **report_os_version(fd, args.os_version)})
+                    if args.apply:
+                        record("multi-mode-confirmed", source="operator")
                     stages = hardware_stages(fd, args, directory, record)
                     passed = run_stages(stages, record, apply=args.apply)
             except ERRORS as exc:

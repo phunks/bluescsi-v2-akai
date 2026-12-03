@@ -1,0 +1,134 @@
+use std::io::{self, Read, Write};
+
+mod split;
+pub(crate) mod timed_pcm;
+pub use split::{PreparedSplitAppend, SplitAppendResult};
+
+use crate::{
+    invalid,
+    sample::{self, GroupedSampleEntry, SampleInfo, SampleListEntry, SampleMemory},
+};
+
+// The sampler's SysEx limit is 4096 bytes. Allow the hex envelope too.
+const MAX_LINE: usize = 3 + 2 * 4096;
+
+/// Read AKAI metadata over an already-open CDC port in AKAI text mode.
+///
+/// Set finite I/O timeouts before connecting. This client never switches
+/// protocols or retries. Close the port before reconnecting after an error.
+pub struct AkaiTextClient<'a, P: Read + Write + ?Sized> {
+    port: &'a mut P,
+    failed: bool,
+}
+
+impl<'a, P: Read + Write + ?Sized> AkaiTextClient<'a, P> {
+    /// Check the firmware's sample metadata capability without accessing RAM.
+    pub fn connect(port: &'a mut P) -> io::Result<Self> {
+        let mut client = Self {
+            port,
+            failed: false,
+        };
+        let reply = client.command("INFOCAPS")?;
+        if reply != b"AKAI-INFO-1" {
+            let kind = if reply == b"ERR invalid-command" || reply.starts_with(b"AKAI-") {
+                io::ErrorKind::Unsupported
+            } else {
+                io::ErrorKind::InvalidData
+            };
+            return Err(io::Error::new(
+                kind,
+                format!("INFOCAPS: expected AKAI-INFO-1, got {}", describe(&reply)),
+            ));
+        }
+        Ok(client)
+    }
+
+    /// Read the sample names and slots without fetching any headers.
+    pub fn list_samples(&mut self) -> io::Result<Vec<SampleListEntry>> {
+        self.metadata("LIST", |reply| sample::list_entries(sample::names(reply)?))
+    }
+
+    /// Group uniquely named `-L`/`-R` candidates with two XL stereo tags at
+    /// their first position in LIST. Only candidate headers are read; partner
+    /// pointers are not verified. Keep the sampler inventory unchanged during the scan.
+    pub fn list_samples_grouped(&mut self) -> io::Result<Vec<GroupedSampleEntry>> {
+        let entries = self.list_samples()?;
+        let result = sample::group_entries(entries, |slot| self.sample_info(slot));
+        self.failed = result.is_err();
+        result
+    }
+
+    /// Read one sample header. `None` requires the exact AKAI no-header reply.
+    pub fn sample_info(&mut self, slot: u8) -> io::Result<Option<SampleInfo>> {
+        self.metadata(&format!("SDAT 00{slot:02x}"), |reply| {
+            sample::info(reply, slot)
+        })
+    }
+
+    /// Read available sample RAM and header blocks.
+    pub fn sample_memory(&mut self) -> io::Result<SampleMemory> {
+        self.metadata("STAT", sample::memory)
+    }
+
+    fn metadata<T>(
+        &mut self,
+        command: &str,
+        parse: impl FnOnce(&[u8]) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if self.failed {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "AKAI text session failed; reconnect",
+            ));
+        }
+        let result = self.command(command).and_then(|line| {
+            let hex = line.strip_prefix(b"OK ").ok_or_else(|| {
+                if line == b"ERR invalid-command" {
+                    io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "AKAI metadata command unavailable",
+                    )
+                } else {
+                    invalid(format!("unexpected reply: {}", describe(&line)))
+                }
+            })?;
+            if hex.len() & 1 != 0 || !hex.iter().all(u8::is_ascii_hexdigit) {
+                return Err(invalid("invalid hex metadata reply"));
+            }
+            let decoded: Vec<_> = hex
+                .chunks_exact(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect();
+            parse(&decoded)
+        });
+        self.failed = result.is_err();
+        result.map_err(|error| io::Error::new(error.kind(), format!("{command}: {error}")))
+    }
+
+    fn command(&mut self, command: &str) -> io::Result<Vec<u8>> {
+        self.send_command(command)?;
+        read_line(self.port, MAX_LINE)
+    }
+
+    fn send_command(&mut self, command: &str) -> io::Result<()> {
+        self.port.write_all(format!("{command}\n").as_bytes())?;
+        self.port.flush()
+    }
+}
+
+fn read_line(port: &mut (impl Read + ?Sized), max: usize) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    for _ in 0..=max {
+        let mut byte = [0];
+        port.read_exact(&mut byte)?;
+        if byte[0] == b'\n' {
+            return Ok(line);
+        }
+        line.push(byte[0]);
+    }
+    Err(invalid("AKAI metadata reply line too long"))
+}
+
+fn describe(line: &[u8]) -> String {
+    String::from_utf8_lossy(&line[..line.len().min(120)]).into_owned()
+}

@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import re
 import sys
 import termios
 
@@ -44,15 +45,31 @@ def parse_sample_header(data, index):
             "playback_mode_raw": data[19], "loop_count_raw": data[16], "loops": loops}
 
 
+def decode_stat_version(raw):
+    if (not isinstance(raw, (list, bytes)) or len(raw) != 2
+            or any(type(value) is not int or not 0 <= value <= 127 for value in raw)):
+        return None
+    minor, major = raw
+    if minor > 99:
+        return None
+    # Real S2000 STAT: OS 1.30 reports 1e 10 and OS 2.00 reports 00 11.
+    # Also accept replies that send the plain major number instead of major + 15.
+    if major >= 15:
+        major -= 15
+    return f"{major}.{minor:02d}"
+
+
 def parse_status(reply):
     data = payload(reply, 0x01)
     if not data:
         raise ValueError("Empty AKAI status reply")
-    result = {"status_sysex_hex": reply.hex(" "), "free_ram_bytes": None}
+    result = {"status_sysex_hex": reply.hex(" "), "free_ram_bytes": None,
+              "stat_version_raw": None, "os_version": None}
     # Published S1000 STAT layout: version (2), blocks (2+2), words (4+4), channel (1).
     # Retain raw data rather than interpreting unfamiliar lengths or inconsistent counters.
     if len(data) != 15:
         return result
+    result.update(stat_version_raw=list(data[:2]), os_version=decode_stat_version(data[:2]))
 
     def septets(start, count):
         return sum(byte << (7 * i) for i, byte in enumerate(data[start:start+count]))
@@ -116,7 +133,45 @@ def read_hardware(fd):
     result = json.loads(reply[3:])
     if not isinstance(result, dict):
         raise ValueError("Invalid HWSTAT report")
+    result["os_version"] = decode_stat_version(result.get("stat_version_raw"))
     return result
+
+
+def read_firmware_version(fd):
+    query(fd, ping_only=True)
+    write_line(fd, b"FWVER\n", 2)
+    reply = read_line(fd, 3)
+    if reply == b"ERR invalid-command":
+        raise ValueError("BlueSCSI firmware does not support FWVER; update the AKAI UF2")
+    if not reply.startswith(b"OK "):
+        raise ValueError(f"BlueSCSI: {reply.decode('ascii', 'replace')}")
+    result = json.loads(reply[3:])
+    if (not isinstance(result, dict) or not isinstance(result.get("firmware_version"), str)
+            or not result["firmware_version"] or type(result.get("akai_api_version")) is not int
+            or result["akai_api_version"] < 1 or type(result.get("bulk_timing")) is not bool):
+        raise ValueError("Invalid FWVER report")
+    if "akai_firmware_version" in result:
+        version = result["akai_firmware_version"]
+        if not isinstance(version, str) or not version:
+            raise ValueError("Invalid FWVER report")
+    if "akai_patch_id" in result:
+        patch_id = result["akai_patch_id"]
+        if not isinstance(patch_id, str) or (patch_id != "unknown" and not re.fullmatch(r"[0-9a-f]{40}", patch_id)):
+            raise ValueError("Invalid FWVER report")
+    return result
+
+
+def report_os_version(fd, override=None):
+    """Best-effort version metadata; never use it to select test behavior."""
+    if override is not None:
+        return {"os_version": override, "os_version_source": "operator"}
+    try:
+        status = read_info(fd)
+    except (OSError, ValueError, termios.error) as error:
+        return {"os_version": None, "os_version_source": "unavailable", "os_version_error": str(error)}
+    version = status["os_version"]
+    return {"os_version": version, "os_version_source": "STAT" if version is not None else "unavailable",
+            "stat_version_raw": status["stat_version_raw"]}
 
 
 def read_info(fd, index=None):
@@ -217,8 +272,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port", help="BlueSCSI CDC device, e.g. /dev/cu.usbmodem1234")
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--status", action="store_true", help="Read STAT and decode S1000-format free RAM")
+    mode.add_argument("--status", action="store_true", help="Read STAT and decode the OS version and S1000-format free RAM")
     mode.add_argument("--hardware", action="store_true", help="Read sample RAM capacity and board presence status")
+    mode.add_argument("--firmware-version", action="store_true", help="Read the BlueSCSI firmware version without accessing the sampler")
     mode.add_argument("--global", dest="global_settings", action="store_true", help="Read Global settings from the Misc block")
     mode.add_argument("--append-candidate", action="store_true", help="Check the next index against the observed no-header reply")
     mode.add_argument("--sample", type=int, metavar="INDEX", help="Read one 0-based sample list index (0–255)")
@@ -240,6 +296,8 @@ def main():
                 result = read_global(fd)
             elif args.hardware:
                 result = read_hardware(fd)
+            elif args.firmware_version:
+                result = read_firmware_version(fd)
             elif args.append_candidate:
                 result = read_append_candidate(fd)
             elif args.stereo_snapshot:

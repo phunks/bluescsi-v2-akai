@@ -1,14 +1,49 @@
 import unittest
 from unittest.mock import patch
 
-from bluescsi_akai_info import (compare_stereo_addresses, parse_global, parse_sample, parse_status,
-                               read_append_candidate, read_global, read_hardware, read_info, read_stereo_snapshot)
+from bluescsi_akai_info import (compare_stereo_addresses, parse_global, parse_sample, parse_status, read_firmware_version,
+                               read_append_candidate, read_global, read_hardware, read_info, read_stereo_snapshot,
+                               report_os_version)
 from test_bluescsi_akai_program import header, name_bytes, sysex
 
 
 class AkaiInfoTest(unittest.TestCase):
+    def test_firmware_version_reads_cdc_without_sampler_status(self):
+        good = b'OK {"firmware_version":"2026.08.18-dev","akai_api_version":1,"bulk_timing":true}'
+        patch_id = "0123456789abcdef0123456789abcdef01234567"
+        updated = good[:-1] + f',"akai_firmware_version":"0.1.1","akai_patch_id":"{patch_id}"}}'.encode()
+        with (patch("bluescsi_akai_info.query") as query, patch("bluescsi_akai_info.write_line") as send,
+              patch("bluescsi_akai_info.read_line", side_effect=[good, updated, updated.replace(patch_id.encode(), b"bad"),
+                                                               b"ERR invalid-command", b"OK {}"])):
+            self.assertEqual(read_firmware_version(42), {"firmware_version": "2026.08.18-dev",
+                                                        "akai_api_version": 1, "bulk_timing": True})
+            query.assert_called_once_with(42, ping_only=True)
+            send.assert_called_once_with(42, b"FWVER\n", 2)
+            version = read_firmware_version(42)
+            self.assertEqual((version["akai_firmware_version"], version["akai_patch_id"]), ("0.1.1", patch_id))
+            with self.assertRaisesRegex(ValueError, "Invalid FWVER report"):
+                read_firmware_version(42)
+            with self.assertRaisesRegex(ValueError, "does not support FWVER"):
+                read_firmware_version(42)
+            with self.assertRaisesRegex(ValueError, "Invalid FWVER report"):
+                read_firmware_version(42)
+
+    def test_report_os_version_is_best_effort_and_override_skips_stat(self):
+        with patch("bluescsi_akai_info.read_info") as read:
+            self.assertEqual(report_os_version(42, "1.02"),
+                             {"os_version": "1.02", "os_version_source": "operator"})
+            read.assert_not_called()
+            read.return_value = {"os_version": "2.00", "stat_version_raw": [0, 17]}
+            self.assertEqual(report_os_version(42),
+                             {"os_version": "2.00", "os_version_source": "STAT", "stat_version_raw": [0, 17]})
+            read.return_value = {"os_version": None, "stat_version_raw": None}
+            self.assertIsNone(report_os_version(42)["os_version"])
+            read.side_effect = TimeoutError("STAT timed out")
+            self.assertEqual(report_os_version(42), {"os_version": None, "os_version_source": "unavailable",
+                                                     "os_version_error": "STAT timed out"})
+
     def test_hardware_requires_capability_and_keeps_unknown_distinct_from_error(self):
-        report = b'OK {"sample_ram_total_bytes":25165824,"boards":{"eb16":"unknown"}}'
+        report = b'OK {"sample_ram_total_bytes":25165824,"stat_version_raw":[0,17],"boards":{"eb16":"unknown"}}'
         with (patch("bluescsi_akai_info.query"), patch("bluescsi_akai_info.write_line") as send,
               patch("bluescsi_akai_info.read_line", side_effect=[b"ERR invalid-command", b"AKAI-HARDWARE-1", report,
                     b"AKAI-HARDWARE-1", b"ERR unsupported-stat-layout"])):
@@ -19,6 +54,7 @@ class AkaiInfoTest(unittest.TestCase):
             send.assert_called_with(42, b"HWSTAT\n", 2)
             self.assertEqual(data["sample_ram_total_bytes"], 25165824)
             self.assertEqual(data["boards"]["eb16"], "unknown")
+            self.assertEqual((data["stat_version_raw"], data["os_version"]), ([0, 17], "2.00"))
             with self.assertRaisesRegex(ValueError, "unsupported-stat-layout"):
                 read_hardware(42)
 
@@ -121,12 +157,23 @@ class AkaiInfoTest(unittest.TestCase):
         with (patch("bluescsi_akai_info.query"), patch("bluescsi_akai_info.write_line"),
               patch("bluescsi_akai_info.read_line", return_value=b"AKAI-INFO-1"),
               patch("bluescsi_akai_info.exchange", return_value=reply) as exchange):
-            self.assertEqual(read_info(42), {"status_sysex_hex": reply.hex(" "), "free_ram_bytes": None})
+            self.assertEqual(read_info(42), {"status_sysex_hex": reply.hex(" "), "free_ram_bytes": None,
+                                              "stat_version_raw": None, "os_version": None})
         exchange.assert_called_once_with(42, b"STAT")
+
+    def test_status_decodes_plain_and_biased_os_versions(self):
+        tail = bytes.fromhex("6e 07 68 07 00 00 00 08 00 76 7b 07 00")
+        for raw, expected in ((b"\x02\x10", "1.02"), (b"\x1e\x10", "1.30"), (b"\x00\x11", "2.00"),
+                              (b"\x1e\x01", "1.30"), (b"\x00\x02", "2.00"), (b"\x64\x11", None)):
+            with self.subTest(raw=raw):
+                status = parse_status(sysex(1, raw + tail))
+                self.assertEqual(status["stat_version_raw"], list(raw))
+                self.assertEqual(status["os_version"], expected)
 
     def test_status_from_cd3000xl(self):
         reply = bytes.fromhex("f0 47 00 01 48 34 10 6e 07 68 07 00 00 00 06 00 78 77 05 00 f7")
         status = parse_status(reply)
+        self.assertEqual(status["os_version"], "1.52")
         self.assertEqual(status["total_sample_words"], 12582912)
         self.assertEqual(status["free_sample_words"], 12450816)
         self.assertEqual(status["free_ram_bytes"], 24901632)

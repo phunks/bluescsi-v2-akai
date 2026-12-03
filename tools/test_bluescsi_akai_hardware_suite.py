@@ -112,8 +112,13 @@ class HardwareSuiteTest(unittest.TestCase):
                 patch.object(hardware.tempfile, "mkdtemp", return_value=directory), \
                 patch.object(hardware, "confirm_multi_mode") as confirm, \
                 patch.object(hardware, "serial_port", return_value=nullcontext(42)) as port, \
-                patch.object(hardware, "hardware_stages", return_value=()):
-            self.assertEqual(hardware.main(["/dev/mock", "--model", "S2000", "--os-version", "1.02"]), 0)
+                patch.object(hardware, "hardware_stages", return_value=()), \
+                patch("bluescsi_akai_info.read_info", side_effect=ValueError("STAT unavailable")) as info:
+            self.assertEqual(hardware.main(["/dev/mock", "--model", "S2000"]), 0)
+            start = json.loads((Path(directory) / "report.jsonl").read_text().splitlines()[0])
+        info.assert_called_once_with(42)
+        self.assertIsNone(start["os_version"])
+        self.assertEqual(start["os_version_error"], "STAT unavailable")
         port.assert_called_once_with("/dev/mock")
         confirm.assert_not_called()
 

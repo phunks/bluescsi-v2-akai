@@ -2,7 +2,34 @@
 
 **Firmware documentation:** Start with the [quick start and firmware overview](docs/firmware.md) or the [USB CDC protocol reference](docs/cdc-protocol.md). Run `just docs` to generate the HTML manual and source reference at `build/docs/html/index.html`.
 
+**For client developers:** See the Rust [`bluescsi-akai-client` crate](rust/akai-client/README.md). Use `Scp1Client` for PCM and sample metadata over [SCP1 passthrough](#scp1-passthrough-quick-start), or `AkaiTextClient` for sample metadata on a port in AKAI text mode.
+
 This experimental firmware patch uses a BlueSCSI v2 (2023.9a or later) as a SCSI initiator to control AKAI samplers from a computer over USB CDC serial. You do not need a VST plug-in, Rust, or the host CLI to build the firmware. See `LICENSE` for the upstream license.
+
+## Verified SCP1 round trip
+
+In one RP2040 hardware run, `Scp1Client::append_sample()` wrote **64 KiB of PCM** to a new slot and verified the header and every PCM byte on readback in **517.382 ms**. That time includes the append's preflight, Bulk setup and exit, and verified readback, but not the initial connection. It is not a one-way transfer rate or a benchmark of the release UF2. See the [hardware round-trip guide](docs/bluescsi-akai-roundtrip.md#direct-scp1-verify-an-append-with-the-rust-client) for the build and measurement details.
+
+## SCP1 passthrough quick start
+
+**USB CDC is the serial connection; SCP1 is the binary protocol on it.** The host sends SCSI commands and raw PCM over that one USB port, and BlueSCSI executes the commands on the physical SCSI bus to the sampler.
+
+Use a UF2 built with `just build-pico-release` from this revision. It includes SCP1 streaming reads for the Rust client without extra build flags. Merge [`bluescsi-akai.example.ini`](bluescsi-akai.example.ini) into `bluescsi.ini` on the SD card for **Hybrid** (AKAI text and SCP1), then reboot. Use [`bluescsi-passthrough.example.ini`](bluescsi-passthrough.example.ini) instead if your client expects **SCP1 only**. Use a dedicated SCSI bus with no other initiators: a failed transfer can reset the bus.
+
+| INI mode | Connection |
+| --- | --- |
+| `InitiatorScsiBridge=true`, `InitiatorScsiBridgePIO=true`, `InitiatorAkaiCdcText=false` | **SCP1 only:** use `Scp1Client::connect(port, 6)`. The USB serial port remains active. |
+| Same bridge settings, with `InitiatorAkaiCdcText=true` | **Hybrid:** use `Scp1Client::connect_hybrid(port, 6)`. It sends `SCP1BEGIN` before the binary probe on the same port. |
+
+Run `list_samples()` first to check the sampler without writing. For PCM, use `download_pcm()` and `append_sample()` on `Scp1Client`. These use SCP1, not the legacy `SCP1WRITE`/`BPSRT` route. Older UF2s use `InitiatorAkaiSerial` as the text-mode key; see the [firmware guide](docs/firmware.md#usb-serial-is-the-connection-scp1-is-a-protocol).
+
+For a read-only check of the bridge in **SCP1-only** mode without the Rust client, replace the example port with your BlueSCSI CDC port:
+
+```sh
+python3 tools/bluescsi_akai_passthrough.py /dev/cu.usbmodem1234561 list
+```
+
+The Python check is not a test of the Rust client's streaming round trip. Leave `InitiatorScsiBridgePIO=true` for `akai-client`; SD-card timing logs (`InitiatorScsiBridgeTiming=true`) are optional diagnostics.
 
 ## Get the source and apply the patch
 
@@ -43,16 +70,16 @@ Building requires CMake and an embedded Arm toolchain such as `arm-none-eabi-gcc
 
 ```sh
 just setup-pico-sdk  # Optional: fetch the SDK ahead of time.
-just build-pico      # Fetch dependencies, apply the patch, and build the UF2.
+just build-pico-release # Build the same configuration used for GitHub Releases.
 ```
 
 The output is `build/firmware/<upstream-commit>/<sdk-tag>/BlueSCSI_Pico.uf2`. If you set `PICO_SDK_PATH`, the build uses that SDK without fetching one and writes `build/firmware/<upstream-commit>/BlueSCSI_Pico.uf2` instead.
 
-### Waveform reads (not validated on hardware)
+### AKAI text mode: SDS waveform reads
 
 `PCMCAPS` returns `AKAI-PCM-1`. With Initiator ID 7, `PCM iioooooooocccc` reads a RAM Sample. All fields are hexadecimal: `ii` is the list index, `oooooooo` the starting frame, and `cccc` the frame count (1–800). The firmware uses `RSPACK` and the SDS receive handshake and returns `OK ` followed by hex-encoded, signed 16-bit little-endian PCM. This does not modify the Sample or require any write options. `just test-akai` covers packet validation and timeout handling on the host.
 
-### SCSI Bulk waveform reads (not validated on hardware; off by default)
+### AKAI text mode: Bulk waveform reads
 
 Set `InitiatorAkaiBulkRead=true` under `[SCSI]` to enable `BPCM iioooooooocccc` on Initiator ID 7. `BULKREADCAPS` then returns `AKAI-BULK-READ-1`. The arguments have the same format as `PCM`, but allow **1–2048 frames**. Use `LIST` and `SDAT` to check the list index and Sample length before requesting a range. `PCM`, `BNHD`, and `BDAT` are unchanged.
 
@@ -78,14 +105,14 @@ Update the default `upstream_rev` in `justfile` only after building and testing 
 ## SD card and first startup
 
 1. Save the sampler's data and power off before setting jumpers and termination according to the [BlueSCSI Initiator instructions](https://bluescsi.com/docs/Initiator-Mode). This experimental firmware uses **SCSI ID 7 for BlueSCSI and LOCAL SCSI ID 6 for the AKAI**. Disconnect any other initiators on the same bus.
-2. Use `bluescsi-akai.example.ini` as a reference for the `[SCSI]` section in `bluescsi.ini` on the SD card. Update existing keys rather than adding a duplicate `[SCSI]` section. The example also enables AKAI write features. The hardware settings tests require the `InitiatorAkaiLoopWrite`, `InitiatorAkaiKeygroupWrite`, and `InitiatorAkaiProgramWrite` flags.
-3. Verify the board is supported before flashing the UF2 with the Pico's BOOTSEL mode. After rebooting, send `PING` followed by a newline over USB CDC to confirm the AKAI mode. `PING` alone does not verify SCSI communication. Use `LIST` to read Sample names and confirm communication.
+2. Use [`bluescsi-akai.example.ini`](bluescsi-akai.example.ini) for Hybrid, or [`bluescsi-passthrough.example.ini`](bluescsi-passthrough.example.ini) for SCP1 only. Merge the selected settings into the SD card's `bluescsi.ini` without duplicating `[SCSI]`. `InitiatorAkaiCdcText=true` enables the AKAI text features (including writes and deletes); set an individual `InitiatorAkai…=false` to disable a feature. If you previously relied on omitted flags to disable features, set them explicitly to `false` before upgrading. For UF2s that predate the rename, use `InitiatorAkaiSerial` instead; older versions may also require explicit `true` feature flags.
+3. Verify the board is supported before flashing the UF2 with the Pico's BOOTSEL mode. After rebooting, follow the [SCP1 connection check](#scp1-passthrough-quick-start) for direct transfers. For AKAI text mode only, send `PING` followed by a newline to check USB, then `LIST` to check communication with the sampler. These text commands do not work in SCP1-only mode.
 
 With `InitiatorAkaiLoopWrite=true`, the firmware supports `TRIMCAPS` and `TSET` in addition to `LOOPCAPS` and `SSET`. `TRIMCAPS` returns `AKAI-TRIM-1`. `TSET` validates and sends the playback range from the Sample header without retransferring PCM. The host should verify the target header before writing and read it back afterward.
 
 With the same setting, `CLEARCAPS` returns `AKAI-LOOP-CLEAR-1`. `CSET` uses the `SSET` Sample header format and accepts only a header with Loop 1 cleared: loop count zero, non-looping playback, and zero dwell in every loop slot. The host should check that the other loop slots are unused and preserve unrelated fields such as playback range. Existing `SSET` and `TSET` restrictions still apply.
 
-## Create, rename, and delete RAM Programs (new features not validated on hardware)
+## Create, rename, and delete RAM Programs (AKAI text mode)
 
 Run these commands from the repository root and set `PORT` to your serial device. Omit `--apply` for a read-only preflight. Save the sampler's data first, and do not edit RAM from the sampler or another application during the operation.
 
@@ -109,10 +136,10 @@ The 41 allowed name characters are digits, space, uppercase `A–Z`, and `# + - 
 | Operation | CAPS and INI settings | Command |
 | --- | --- | --- |
 | Create by name | `PNEWCAPS` → `AKAI-PNAME-NEW-1` / `InitiatorAkaiWorkCreate=true` | `PNEW <192-byte Program header, expanded low nibble first and hex-encoded>` → read back → `KNEW <empty Keygroup header in the same format>` |
-| Append a Keygroup | `KADDCAPS` → `AKAI-KADD-1` / `InitiatorAkaiKeygroupAdd=true` (off by default) | `KADD <1-byte index + 1-byte original count + 12-byte current name>` |
-| Delete one Keygroup | `KDELCAPS` → `AKAI-KDEL-1` / `InitiatorAkaiKeygroupDelete=true` (off by default) | `KDEL <1-byte index + 1-byte original count + 1-byte Keygroup index + 2-byte block address + 12-byte current name>` |
+| Append a Keygroup | `KADDCAPS` → `AKAI-KADD-1` / `InitiatorAkaiKeygroupAdd=true` | `KADD <1-byte index + 1-byte original count + 12-byte current name>` |
+| Delete one Keygroup | `KDELCAPS` → `AKAI-KDEL-1` / `InitiatorAkaiKeygroupDelete=true` | `KDEL <1-byte index + 1-byte original count + 1-byte Keygroup index + 2-byte block address + 12-byte current name>` |
 | Rename | `PRENCAPS` → `AKAI-PREN-1` / `InitiatorAkaiProgramWrite=true` | `PREN <1-byte index + 12-byte current name + 12-byte new name>` (`PHEADER 0x28`) |
-| Delete | `PDELCAPS` → `AKAI-PDEL-1` / `InitiatorAkaiProgramDelete=true` (off by default) | `PDEL <1-byte index + 12-byte current name>` (`DELP 0x12`) |
+| Delete | `PDELCAPS` → `AKAI-PDEL-1` / `InitiatorAkaiProgramDelete=true` | `PDEL <1-byte index + 12-byte current name>` (`DELP 0x12`) |
 
 Each command acknowledges success with `OK f04700164800f7`. Do not rely on the ACK alone: read back `PLIST` and, when needed, `PDAT` and `KDAT`. The firmware fetches `PLIST` immediately before `PNEW`, `PREN`, and `PDEL` to reject name collisions, name/index mismatches, ambiguous duplicate names, and deletion of the last Program. It rejects `PNEW` when there are already 254 or more Programs to avoid colliding with reserved creation indices. `NEWCAPS` and `SDEL` are unchanged.
 
@@ -228,7 +255,7 @@ Neither route sends an assignment if a channel is shared, OMNI is in use, or the
 
 ## Upload stereo WAV channels as separate Samples
 
-Upload one stereo WAV or two mono WAVs with matching sample rates and lengths as two mono Samples in RAM, named `NAME-L` and `NAME-R`. Inputs must be 16-bit PCM at 22.05 or 44.1 kHz; a `.wav` extension is not required. Set `InitiatorAkaiSerial=true` and `InitiatorAkaiBulkUpload=true` under `[SCSI]` and use a UF2 whose `BULKUPLOADCAPS` returns `AKAI-BULK-UPLOAD-3`.
+Upload one stereo WAV or two mono WAVs with matching sample rates and lengths as two mono Samples in RAM, named `NAME-L` and `NAME-R`. Inputs must be 16-bit PCM at 22.05 or 44.1 kHz; a `.wav` extension is not required. Set `InitiatorAkaiCdcText=true` and `InitiatorAkaiBulkUpload=true` under `[SCSI]` and use a UF2 whose `BULKUPLOADCAPS` returns `AKAI-BULK-UPLOAD-3`.
 
 ```sh
 TOOL="$PWD/tools/bluescsi_akai_stereo_upload.py"
@@ -265,7 +292,7 @@ python3 "$TOOL" "$PORT" --stereo-snapshot 'TEST-L' 'TEST-R' --keygroup 0 0
 
 `reciprocal_address_match` is `true` when each Sample's `SSPAIR` matches the other Sample's `SBADD`. It is `false` if both directions can be checked and at least one does not match, or `null` if unassigned, unresolved, or ambiguous references prevent comparison. This checks addresses only; it does not create or clear a link or verify playback on the sampler.
 
-### Set `SSPAIR` and stereo tags (off by default)
+### Set `SSPAIR` and stereo tags
 
 Use a UF2 that supports stereo pointer writes and set `InitiatorAkaiStereoPointers=true` under `[SCSI]`. Assign two disposable mono Samples to different Zones in the same Keygroup before running the command. Without `--apply`, the command is read-only. Do not edit the sampler from its panel or another application during the operation.
 
@@ -276,7 +303,7 @@ python3 "$PWD/tools/bluescsi_akai_stereo_pointers.py" "$PORT" TEST-L TEST-R --ke
 
 `AKAI-SPTR-2` writes reciprocal addresses to both `SSPAIR` fields, changes the type byte from `0x03` to `0x83`, and reads back the full headers. The same set operation can update just the tags on a reciprocal pair created with `AKAI-SPTR-1` that still uses `0x03`. `--clear --apply` resets the reciprocal pair's tags to `0x03` and pointers to `ffff`. Tag writes have not been validated on hardware. These writes are not atomic. After an error, reread both Samples; the CLI does not retry or restore automatically.
 
-## Rename RAM Samples (not validated on hardware; off by default)
+## Rename RAM Samples (not validated on hardware)
 
 Set `InitiatorAkaiSampleRename=true` to enable `SREN`, which changes only the name of an existing mono Sample. The new name must be unused and consist of 1–12 characters from the Akai character table. Stereo-linked Samples are not supported.
 
@@ -288,7 +315,7 @@ python3 "$TOOL" "$PORT" --sample 'OLD SAMPLE' --rename-to 'NEW SAMPLE' --apply -
 
 Without `--apply`, the CLI only runs preflight checks. After applying, it looks up the Sample by its new name even if the list was reordered, and verifies that the rest of the header is unchanged. Optional `--verify-pcm` reads over SDS and compares all PCM bytes. The operation does not rewrite Program Zones. How the sampler handles existing assignment displays and references has not been verified on hardware, so start with a disposable Sample that is not assigned to a Zone. If an error occurs, check RAM before retrying.
 
-## Edit RAM Sample settings (not validated on hardware; off by default)
+## Edit RAM Sample settings (not validated on hardware)
 
 Set `InitiatorAkaiSampleEdit=true` under `[SCSI]` and reboot. This targets RAM Samples with 192-byte XL-format headers and a valid Rate field. Start with a disposable Sample that you have confirmed on the sampler is not stereo-paired. Do not edit the Sample concurrently from another application or the sampler itself.
 

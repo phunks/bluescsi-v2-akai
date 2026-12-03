@@ -1,0 +1,231 @@
+use std::{collections::HashMap, io};
+
+use crate::invalid;
+
+pub(crate) const NO_HEADER: &[u8] = b"\xf0\x47\x00\x16\x48\x01\xf7";
+pub(crate) const ALPHABET: &[u8] = b"0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ#+-.";
+
+/// An entry in the sampler's current sample list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SampleListEntry {
+    /// Zero-based slot as used by [`crate::Scp1Client::download_pcm`].
+    pub slot: u8,
+    /// Display name with trailing padding removed. Unknown characters are `?`.
+    pub name: String,
+}
+
+/// A display row in the grouped sample list. Slots retain their LIST indices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupedSampleEntry {
+    /// Not grouped; this does not imply that the sample is mono.
+    Single(SampleListEntry),
+    /// Unique `-L`/`-R` names with XL stereo tags on both headers.
+    /// The reciprocal partner pointers are not verified.
+    Stereo {
+        name: String,
+        left_slot: u8,
+        right_slot: u8,
+    },
+}
+
+/// Metadata read from a single resident sample header; no PCM is fetched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SampleInfo {
+    pub slot: u8,
+    pub name: String,
+    pub frames: u32,
+    /// Sample rate in Hz, when present in the header layout.
+    pub sample_rate: Option<u16>,
+    pub root_note: u8,
+    header: Vec<u8>,
+}
+
+impl SampleInfo {
+    /// Decoded header bytes for applications that still inspect model-specific fields.
+    /// This does not include SysEx framing, slot selectors or nibble encoding.
+    pub fn into_header(self) -> Vec<u8> {
+        self.header
+    }
+}
+
+/// Available sample memory and header slots reported by the sampler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SampleMemory {
+    pub free_bytes: u32,
+    /// Free header blocks as reported by STAT; shared with other Akai objects.
+    pub free_blocks: u32,
+}
+
+pub(crate) fn slot_septets(slot: u8) -> [u8; 2] {
+    [slot & 127, slot >> 7]
+}
+
+pub(crate) fn septet_value(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .enumerate()
+        .map(|(i, &byte)| u32::from(byte) << (7 * i))
+        .sum()
+}
+
+pub(crate) fn payload(reply: &[u8], opcode: u8) -> io::Result<&[u8]> {
+    if reply.len() < 6
+        || !reply.starts_with(&[0xf0, 0x47, 0, opcode, 0x48])
+        || reply.last() != Some(&0xf7)
+        || reply[5..reply.len() - 1].iter().any(|&byte| byte > 127)
+    {
+        return Err(invalid("invalid AKAI SysEx reply"));
+    }
+    Ok(&reply[5..reply.len() - 1])
+}
+
+pub(crate) fn names(reply: &[u8]) -> io::Result<Vec<[u8; 12]>> {
+    let data = payload(reply, 5)?;
+    if data.len() < 2 || data.len() - 2 != septet_value(&data[..2]) as usize * 12 {
+        return Err(invalid("invalid AKAI sample list length"));
+    }
+    Ok(data[2..]
+        .chunks_exact(12)
+        .map(|name| name.try_into().unwrap())
+        .collect())
+}
+
+pub(crate) fn list_entries(names: Vec<[u8; 12]>) -> io::Result<Vec<SampleListEntry>> {
+    if names.len() > usize::from(u8::MAX) + 1 {
+        return Err(invalid("AKAI sample list exceeds the 256-slot API limit"));
+    }
+    Ok(names
+        .into_iter()
+        .enumerate()
+        .map(|(slot, encoded)| SampleListEntry {
+            slot: slot as u8,
+            name: display_name(&encoded),
+        })
+        .collect())
+}
+
+pub(crate) fn group_entries(
+    entries: Vec<SampleListEntry>,
+    mut read_info: impl FnMut(u8) -> io::Result<Option<SampleInfo>>,
+) -> io::Result<Vec<GroupedSampleEntry>> {
+    fn channel(name: &str) -> Option<(&str, usize)> {
+        let (base, suffix) = name.rsplit_once('-')?;
+        if base.is_empty() || base.contains('?') {
+            return None;
+        }
+        match suffix {
+            "L" => Some((base, 0)),
+            "R" => Some((base, 1)),
+            _ => None,
+        }
+    }
+
+    let mut candidates: HashMap<&str, [Vec<usize>; 2]> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if let Some((base, side)) = channel(&entry.name) {
+            candidates.entry(base).or_default()[side].push(index);
+        }
+    }
+
+    let mut tagged = |entry: &SampleListEntry| -> io::Result<bool> {
+        match read_info(entry.slot)? {
+            Some(info) if info.name == entry.name => Ok(info.header[0] == 0x83),
+            _ => Err(invalid(format!(
+                "sample header at slot {} no longer matches LIST name {:?}",
+                entry.slot, entry.name
+            ))),
+        }
+    };
+
+    let mut grouped = Vec::with_capacity(entries.len());
+    let mut skip = vec![false; entries.len()];
+    for (index, entry) in entries.iter().enumerate() {
+        if skip[index] {
+            continue;
+        }
+        if let Some((base, _)) = channel(&entry.name) {
+            let [left, right] = &candidates[base];
+            if let ([left], [right]) = (left.as_slice(), right.as_slice()) {
+                let (left, right) = (*left, *right);
+                if index == left.min(right) && tagged(&entries[left])? && tagged(&entries[right])? {
+                    grouped.push(GroupedSampleEntry::Stereo {
+                        name: base.to_owned(),
+                        left_slot: entries[left].slot,
+                        right_slot: entries[right].slot,
+                    });
+                    skip[left.max(right)] = true;
+                    continue;
+                }
+            }
+        }
+        grouped.push(GroupedSampleEntry::Single(entry.clone()));
+    }
+    Ok(grouped)
+}
+
+pub(crate) fn display_name(encoded: &[u8]) -> String {
+    let name: String = encoded
+        .iter()
+        .map(|&byte| char::from(ALPHABET.get(usize::from(byte)).copied().unwrap_or(b'?')))
+        .collect();
+    name.trim_end_matches(' ').to_owned()
+}
+
+pub(crate) fn header(reply: &[u8], slot: u8) -> io::Result<Vec<u8>> {
+    let data = payload(reply, 0x0b)?;
+    if !data.starts_with(&[slot & 15, slot >> 4]) && !data.starts_with(&slot_septets(slot)) {
+        return Err(invalid("unexpected sample header index"));
+    }
+    let nibbles = &data[2..];
+    if nibbles.len() & 1 != 0 || nibbles.iter().any(|&n| n > 15) {
+        return Err(invalid("malformed sample header nibbles"));
+    }
+    let header: Vec<_> = nibbles.chunks_exact(2).map(|n| n[0] | n[1] << 4).collect();
+    if header.len() < 86
+        || header[16] > 4
+        || !(header[0] == 3 || (header.len() == 192 && header[0] == 0x83 && header[15] == 0x80))
+    {
+        return Err(invalid("invalid sample header"));
+    }
+    Ok(header)
+}
+
+pub(crate) fn info(reply: &[u8], slot: u8) -> io::Result<Option<SampleInfo>> {
+    if reply == NO_HEADER {
+        return Ok(None);
+    }
+    let header = header(reply, slot)?;
+    let name = display_name(&header[3..15]);
+    if name.contains('?') {
+        return Err(invalid("unsupported AKAI sample header name encoding"));
+    }
+    Ok(Some(SampleInfo {
+        slot,
+        name,
+        frames: u32::from_le_bytes(header[26..30].try_into().unwrap()),
+        sample_rate: (header.len() >= 140 && header[15] == 0x80)
+            .then(|| u16::from_le_bytes([header[138], header[139]])),
+        root_note: header[2],
+        header,
+    }))
+}
+
+pub(crate) fn memory(reply: &[u8]) -> io::Result<SampleMemory> {
+    let data = payload(reply, 1)?;
+    if data.len() != 15 {
+        return Err(invalid("unknown AKAI STAT layout"));
+    }
+    let (total_blocks, free_blocks) = (septet_value(&data[2..4]), septet_value(&data[4..6]));
+    let (total_words, free_words) = (septet_value(&data[6..10]), septet_value(&data[10..14]));
+    if total_words == 0
+        || free_words > total_words
+        || total_blocks == 0
+        || free_blocks > total_blocks
+    {
+        return Err(invalid("inconsistent AKAI STAT counters"));
+    }
+    Ok(SampleMemory {
+        free_bytes: 2 * free_words,
+        free_blocks,
+    })
+}
