@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 import wave
 
 import bluescsi_akai_roundtrip as rt
+import bluescsi_akai_bulk as bulk
 from bluescsi_akai_list import ALPHABET
 
 
@@ -33,6 +34,208 @@ def name_bytes(name):
 
 SUITE_CAPS = {**rt.CAPS, "XSETCAPS": rt.SAMPLE_EDIT_CAP, "BULKREADCAPS": rt.BULK_READ_CAP}
 PROVISION_CAPS = {**SUITE_CAPS, **rt.FIXTURE_CAPS}
+
+
+class BulkSpeedTests(unittest.TestCase):
+    def test_pc_drives_cdb_sequence_and_checks_advertised_size(self):
+        with patch.object(bulk, "write_line") as write, \
+                patch.object(bulk, "_read_fixed_reply", side_effect=[b"", bytes(3), b"", b"\0\x10\x02",
+                                                                    bytes(4096), b"\xff\n", b""]):
+            self.assertEqual(bulk.read_scsi_pcm(1, 130, 384, 2049), bytes(4096) + b"\xff\n")
+        self.assertEqual([call.args[1] for call in write.call_args_list], [
+            b"CDB 090001010000\n", b"CDB 0d0000000000\n",
+            b"CDB 0c0000001200f047000c48020100030000011000000100f7\n",
+            b"CDB 0d0000000080\n", b"CDB 0e0000100080\n", b"CDB 0e0000000280\n", b"CDB 090000000000\n",
+        ])
+        with patch.object(bulk, "write_line") as write, \
+                patch.object(bulk, "_read_fixed_reply", side_effect=[b"", bytes(3), b"", b"\0\0\x04", b""]):
+            with self.assertRaisesRegex(ValueError, "advertised 4 bytes, expected 2"):
+                bulk.read_scsi_pcm(1, 0, 0, 1)
+        self.assertEqual(write.call_count, 5)
+        self.assertEqual(write.call_args.args[1], b"CDB 090000000000\n")
+        with patch.object(bulk, "write_line") as write, \
+                patch.object(bulk, "_read_fixed_reply", side_effect=TimeoutError):
+            with self.assertRaises(TimeoutError):
+                bulk.read_scsi_pcm(1, 0, 0, 1)
+        write.assert_called_once()
+
+    def test_early_stream_frames_and_rejects_cleanup_failure(self):
+        with patch.object(bulk, "write_line") as write, \
+                patch.object(bulk, "_read_binary_reply", side_effect=[bytes(4096), b"\xff\n"]) as read, \
+                patch.object(bulk, "read_line", return_value=b"DONE"):
+            self.assertEqual(bulk.read_binary_stream(1, 3, 0, 2049, early=True), bytes(4096) + b"\xff\n")
+        write.assert_called_once_with(1, b"BPSRE 03000000000801\n", 2)
+        self.assertEqual([call.args for call in read.call_args_list], [(1, 2048), (1, 1)])
+        with patch.object(bulk, "write_line") as write, \
+                patch.object(bulk, "_read_binary_reply", return_value=b"\x01\x02"), \
+                patch.object(bulk, "read_line", return_value=b"ERR bulk-read-disable 2"):
+            with self.assertRaisesRegex(ValueError, "bulk-read-disable"):
+                bulk.read_binary_stream(1, 3, 0, 1, early=True)
+        write.assert_called_once()
+
+    def test_early_ab_uses_same_sampler_window_and_alternates_delivery(self):
+        caps = {"INFOCAPS": rt.CAPS["INFOCAPS"], "BPSRWCAPS": bulk.STREAM_WIDE_CAP,
+                "BPSRECAPS": bulk.STREAM_EARLY_CAP}
+        data = bytes(256)
+        snapshot = (["STREAM TEST"], 0, bytes(192), {"frames": 128, "sample_rate_hz": 22050})
+        with patch.object(rt, "sample_snapshot", return_value=snapshot), \
+                patch.object(rt, "read_binary_stream", return_value=data) as read, \
+                patch.object(rt, "perf_counter", side_effect=range(20)), patch("sys.stdout", new=StringIO()):
+            record = Mock()
+            rt.bulk_stream_ab(1, caps, "STREAM TEST", record, (22050, data), early=True)
+        self.assertEqual([call.kwargs for call in read.call_args_list],
+                         [{"wide": True, "early": flag} for flag in (False, True) * 5])
+        self.assertEqual(record.call_args.kwargs["comparison"], "delivery")
+
+    def test_stream_uses_one_request_and_requires_done(self):
+        with patch.object(bulk, "write_line") as write, \
+                patch.object(bulk, "_read_binary_reply", side_effect=[bytes(8192), b"\xff\n"]) as read, \
+                patch.object(bulk, "read_line", return_value=b"DONE"):
+            self.assertEqual(bulk.read_binary_stream(1, 3, 0, 4097), bytes(8192) + b"\xff\n")
+        write.assert_called_once_with(1, b"BPSR 03000000001001\n", 2)
+        self.assertEqual([call.args for call in read.call_args_list], [(1, 4096), (1, 1)])
+        with patch.object(bulk, "write_line") as write, patch.object(bulk, "_read_binary_reply", return_value=b"\0\0"), \
+                patch.object(bulk, "read_line", return_value=b"ERR incomplete"):
+            with self.assertRaisesRegex(ValueError, "Expected streaming Bulk DONE"):
+                bulk.read_binary_stream(1, 3, 0, 1, scsi_4k=True)
+        write.assert_called_once_with(1, b"BPSR4 03000000000001\n", 2)
+
+    def test_read_only_stream_ab_alternates_and_reports_verified_medians(self):
+        caps = {"INFOCAPS": rt.CAPS["INFOCAPS"], "BPSRCAPS": bulk.STREAM_CAP, "BPSR4CAPS": bulk.STREAM_4K_CAP}
+        data = bytes(range(256))
+        snapshot = (["STREAM TEST"], 0, bytes(192), {"frames": 128, "sample_rate_hz": 22050})
+        times = [value for start in range(0, 20, 4) for value in (start, start + 2, start + 2, start + 3)]
+        with patch.object(rt, "sample_snapshot", return_value=snapshot) as inspect, \
+                patch.object(rt, "read_binary_stream", return_value=data) as read, \
+                patch.object(rt, "perf_counter", side_effect=times), patch("sys.stdout", new=StringIO()):
+            record = Mock()
+            rt.bulk_stream_ab(1, caps, "STREAM TEST", record, (22050, data))
+        self.assertEqual([(call.args, call.kwargs) for call in read.call_args_list],
+                         [((1, 0, 0, 128), {"scsi_4k": flag}) for flag in (False, True) * 5])
+        self.assertEqual(inspect.call_count, 11)
+        record.assert_called_with("bulk-stream-ab-pass", median_2k_kib_per_second=0.125,
+                                  median_4k_kib_per_second=0.25, speedup=2, pcm_sha256=rt.hashlib.sha256(data).hexdigest())
+
+    def test_wide_stream_framing_and_ab_keep_scsi_commands_at_four_kib(self):
+        with patch.object(bulk, "write_line") as write, \
+                patch.object(bulk, "_read_binary_reply", side_effect=[bytes(16384), b"\xff\n"]) as read, \
+                patch.object(bulk, "read_line", return_value=b"DONE"):
+            self.assertEqual(bulk.read_binary_stream(1, 3, 0, 8193, wide=True), bytes(16384) + b"\xff\n")
+        write.assert_called_once_with(1, b"BPSRW 03000000002001\n", 2)
+        self.assertEqual([call.args for call in read.call_args_list], [(1, 8192), (1, 1)])
+        caps = {"INFOCAPS": rt.CAPS["INFOCAPS"], "BPSR4CAPS": bulk.STREAM_4K_CAP, "BPSRWCAPS": bulk.STREAM_WIDE_CAP}
+        data = bytes(256)
+        snapshot = (["STREAM TEST"], 0, bytes(192), {"frames": 128, "sample_rate_hz": 22050})
+        with patch.object(rt, "sample_snapshot", return_value=snapshot), \
+                patch.object(rt, "read_binary_stream", return_value=data) as read, \
+                patch.object(rt, "perf_counter", side_effect=range(20)), patch("sys.stdout", new=StringIO()):
+            record = Mock()
+            rt.bulk_stream_ab(1, caps, "STREAM TEST", record, (22050, data), wide=True)
+        self.assertEqual([call.kwargs for call in read.call_args_list],
+                         [{"scsi_4k": True, "wide": flag} for flag in (False, True) * 5])
+        self.assertEqual(record.call_args.kwargs["comparison"], "window_bytes")
+
+    def test_stream_ab_stops_on_missing_capability_or_mismatched_pcm(self):
+        caps = {"INFOCAPS": rt.CAPS["INFOCAPS"], "BPSRCAPS": bulk.STREAM_CAP}
+        snapshot = (["STREAM TEST"], 0, bytes(192), {"frames": 128, "sample_rate_hz": 22050})
+        with patch.object(rt, "sample_snapshot", return_value=snapshot) as inspect, \
+                patch.object(rt, "read_binary_stream", side_effect=[bytes(256), bytes(255) + b"\x01"]) as read:
+            with self.assertRaisesRegex(ValueError, "BPSR4CAPS"):
+                rt.bulk_stream_ab(1, caps, "STREAM TEST", Mock(), (22050, bytes(256)))
+            inspect.assert_not_called()
+            read.assert_not_called()
+            caps["BPSR4CAPS"] = bulk.STREAM_4K_CAP
+            with self.assertRaisesRegex(ValueError, "4 KiB trial 1.*differs"):
+                rt.bulk_stream_ab(1, caps, "STREAM TEST", Mock(), (22050, bytes(256)))
+            self.assertEqual(read.call_count, 2)
+
+    def test_binary_8k_read_batches_and_requires_capability_before_writing(self):
+        with patch.object(rt, "read_binary_block", side_effect=[bytes(8192)] * 8 + [bytes(2)]) as read:
+            self.assertEqual(rt.bulk_pcm(1, 3, 32769, binary=True, binary_8k=True), bytes(65538))
+            self.assertEqual([call.args for call in read.call_args_list],
+                             [(1, 3, offset, 4096) for offset in range(0, 32768, 4096)] + [(1, 3, 32768, 1)])
+        caps = {**PROVISION_CAPS, "BULKBCAPS": bulk.BINARY_CAP}
+        with patch.object(rt, "list_samples") as list_samples:
+            with self.assertRaisesRegex(ValueError, "AKAI-BULK-READ-8K-1"):
+                rt.bulk_speed(1, caps, "BULK SPEED", Mock(), (22050, bytes(128)), apply=True, binary_8k=True)
+        list_samples.assert_not_called()
+
+    def test_binary_window_and_fragmented_read_preserve_raw_bytes(self):
+        data = b"\x00\n\xff\r" * 1025
+        with patch.object(bulk, "write_line") as write, patch.object(bulk, "read_line", return_value=
+                b"DONE; received=4100 scsi_done=4100"):
+            bulk.upload_windows(1, 4, name_bytes("BULK SPEED"), 22050, data, binary=True)
+            command, body = write.call_args.args[1].split(b"\n", 1)
+            self.assertTrue(command.startswith(b"BBHD "))
+            self.assertEqual(body, data)
+        with patch.object(bulk, "write_line") as write, patch.object(bulk.select, "select", return_value=([1], [], [])), \
+                patch.object(bulk.os, "read", side_effect=[b"O", b"K\n", b"\0", b"\n\xff\r"]):
+            self.assertEqual(bulk.read_binary_block(1, 4, 0, 2), data[:4])
+            write.assert_called_once_with(1, b"BPRW 04000000000002\n", 2)
+
+    def test_queue_writes_both_blocks_before_reading_window_reply(self):
+        data = bytes(8194)
+        events = Mock()
+        with patch.object(bulk, "write_line", side_effect=events.write), patch.object(bulk, "read_line", side_effect=events.read):
+            events.read.side_effect = [b"ACK; received=8192 scsi_done=8192", b"DONE; received=8194 scsi_done=8194"]
+            bulk.upload_windows(1, 4, name_bytes("BULK SPEED"), 22050, data)
+        self.assertEqual([call[0] for call in events.mock_calls], ["write", "read", "write", "read"])
+        first, second = events.write.call_args_list[0].args[1].splitlines()
+        self.assertTrue(first.startswith(b"BQHD "))
+        self.assertEqual(second, b"BQNX 00001000" + b"0" * 8192)
+        self.assertEqual(events.write.call_args_list[1].args[1], b"BQDT 000020000000\n")
+
+    def test_queue_does_not_retry_after_partial_scsi_failure(self):
+        with patch.object(bulk, "write_line") as write, patch.object(bulk, "read_line", return_value=
+                b"ERR bulk-pcm 2; disable 0; received=8192 scsi_done=4096"):
+            with self.assertRaisesRegex(ValueError, "no automatic retransmission"):
+                bulk.upload_windows(1, 4, name_bytes("BULK SPEED"), 22050, bytes(8194))
+        write.assert_called_once()
+
+    def test_preflight_and_timed_roundtrip(self):
+        wav = Path(__file__).resolve().parents[1] / "tests" / "sine_mono_22050.wav"
+        rate, data = rt.load_fixture(wav, None)
+        name = "BULK SPEED"
+        header = bytes(3) + name_bytes(name) + bytes(177)
+        snapshot = (["OTHER", name], 1, header, {"frames": 3003, "sample_rate_hz": rate})
+        for apply in (False, True):
+            with self.subTest(apply=apply), \
+                    patch.object(rt, "list_samples", return_value=["OTHER"]), \
+                    patch.object(rt, "parse_status", return_value={"free_header_blocks": 1, "free_ram_bytes": 6006}), \
+                    patch.object(rt, "exchange", side_effect=[b"status", rt.NO_HEADER, rt.NO_HEADER,
+                                                              data[:4096], data[4096:]]) as exchange, \
+                    patch.object(rt, "sample_snapshot", return_value=snapshot), \
+                    patch.object(rt, "write_line") as write, patch.object(rt, "read_line", side_effect=[b"ACK", b"DONE"]), \
+                    patch.object(rt, "perf_counter", side_effect=[1, 3, 5, 6]), patch("sys.stdout", new=StringIO()) as output:
+                record = Mock()
+                rt.bulk_speed(1, PROVISION_CAPS, name, record, (rate, data), apply=apply)
+                commands = [call.args[1] for call in exchange.call_args_list]
+                self.assertEqual(commands[:2], [b"STAT", b"SDAT 0001"])
+                if apply:
+                    self.assertEqual(commands[2:], [b"SDAT 0001", b"BPCM 01000000000800", b"BPCM 010000080003bb"])
+                    self.assertEqual([call.args[1].split()[0] for call in write.call_args_list], [b"BNHD", b"BDAT"])
+                    record.assert_any_call("bulk-speed-upload", bytes=6006, seconds=2, kib_per_second=6006 / 2048)
+                    record.assert_any_call("bulk-speed-download", bytes=6006, seconds=1, kib_per_second=6006 / 1024)
+                    self.assertIn("5.87 KiB/s", output.getvalue())
+                else:
+                    self.assertEqual(len(commands), 2)
+                    write.assert_not_called()
+                    self.assertEqual(output.getvalue(), "")
+
+    def test_existing_name_prevents_upload(self):
+        with patch.object(rt, "list_samples", return_value=["BULK SPEED"]), patch.object(rt, "bulk_upload_fixture") as upload:
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                rt.bulk_speed(1, PROVISION_CAPS, "BULK SPEED", Mock(), (22050, bytes(128)), apply=True)
+        upload.assert_not_called()
+
+    def test_list_change_after_preflight_prevents_upload(self):
+        with patch.object(rt, "list_samples", side_effect=[[], [], ["OTHER"]]), \
+                patch.object(rt, "parse_status", return_value={"free_header_blocks": 1, "free_ram_bytes": 128}), \
+                patch.object(rt, "exchange", side_effect=[b"status", rt.NO_HEADER]), \
+                patch.object(rt, "bulk_upload_fixture") as upload:
+            with self.assertRaisesRegex(ValueError, "changed after preflight"):
+                rt.bulk_speed(1, PROVISION_CAPS, "BULK SPEED", Mock(), (22050, bytes(128)), apply=True)
+        upload.assert_not_called()
 
 
 class Sampler:
@@ -799,10 +1002,10 @@ class MultiSuiteTest(unittest.TestCase):
         for args, expects_notice in modes:
             with self.subTest(args=args), TemporaryDirectory() as directory:
                 report = Path(directory) / "report.jsonl"
-                argv = ["roundtrip", "/dev/unused", "--model", "S3000XL", "--os-version", "1.52",
-                        "--report", str(report), *args]
+                argv = ["roundtrip", "/dev/unused", "--model", "S3000XL", "--report", str(report), *args]
                 with patch.object(rt.sys, "argv", argv), patch.object(rt.sys, "stderr", new_callable=StringIO) as stderr, \
                         patch.object(rt.sys, "stdout", new_callable=StringIO), patch.object(rt, "run"), \
+                        patch("bluescsi_akai_info.read_info", return_value={"os_version": "1.52", "stat_version_raw": [52, 16]}), \
                         patch.object(rt, "serial_port") as serial:
                     def connect(port):
                         self.assertEqual("select Multi mode" in stderr.getvalue(), expects_notice)
@@ -811,8 +1014,11 @@ class MultiSuiteTest(unittest.TestCase):
                     serial.side_effect = connect
                     self.assertEqual(rt.main(), 0)
                     serial.assert_called_once_with("/dev/unused")
-                events = [json.loads(line)["event"] for line in report.read_text().splitlines()]
-                self.assertEqual(events, ["start", "multi-mode-required"] if expects_notice else ["start"])
+                events = [json.loads(line) for line in report.read_text().splitlines()]
+                self.assertEqual(events[0]["os_version"], "1.52")
+                self.assertEqual(events[0]["os_version_source"], "STAT")
+                self.assertEqual([event["event"] for event in events],
+                                 ["start", "multi-mode-required"] if expects_notice else ["start"])
 
     def test_failed_assignment_reports_actual_target_and_other_parts_without_retry(self):
         baseline = {i: bytes(192) for i in range(16)}

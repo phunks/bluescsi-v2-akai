@@ -3,14 +3,17 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <string>
 #include <vector>
 
 using Bytes = std::vector<uint8_t>;
 static std::vector<Bytes> replies;
 static size_t nextReply;
 static unsigned now, pcmWrites, disables;
+static std::vector<int> headerTiming, pcmTiming;
 static bool headerSent;
 static Bytes sentHeader;
+static Bytes sentPcm;
 static constexpr uint8_t akaiPoll[6] = {0x0d};
 static constexpr uint8_t akaiDisable[6] = {0x09, 0, 1, 0};
 
@@ -19,6 +22,16 @@ static uint32_t platform_millis() { return now; }
 static uint32_t time_us_32() { return now * 1000; }
 template<typename... Args>
 static void logmsg(Args...) {}
+static void logmsg(const char *, int status, const char *, int ackUs, const char *, int polls,
+                   const char *, int empty, const char *, int waits)
+{
+    headerTiming = {status, ackUs, polls, empty, waits};
+}
+static void logmsg(const char *, int status, const char *, int bytes, const char *, int dataUs,
+                   const char *, int commandUs)
+{
+    pcmTiming = {status, bytes, dataUs, commandUs};
+}
 static void platform_delay_ms_with_usb(unsigned ms) { now += ms; }
 static void platform_reset_watchdog() {}
 static bool akaiDecode(const char *input, uint8_t *out, size_t size)
@@ -35,7 +48,7 @@ static bool akaiDecode(const char *input, uint8_t *out, size_t size)
 }
 
 static int akaiCommand(const uint8_t *cmd, uint8_t *in = nullptr, size_t inBytes = 0,
-                       const uint8_t *out = nullptr, size_t outBytes = 0)
+                       const uint8_t *out = nullptr, size_t outBytes = 0, uint32_t *dataUs = nullptr)
 {
     if (cmd == akaiPoll)
     {
@@ -52,7 +65,11 @@ static int akaiCommand(const uint8_t *cmd, uint8_t *in = nullptr, size_t inBytes
     }
     else if (cmd[0] == 0x0c && cmd[5] == 0x80)
     {
-        assert(outBytes == 2 && nextReply == replies.size());
+        assert(outBytes && nextReply == replies.size());
+        sentPcm.assign(out, out + outBytes);
+        assert(dataUs);
+        *dataUs += 1000;
+        now += 2;
         ++pcmWrites;
     }
     else if (cmd[0] == 0x0c)
@@ -68,6 +85,7 @@ static int akaiCommand(const uint8_t *cmd, uint8_t *in = nullptr, size_t inBytes
     return 0;
 }
 
+#define AKAI_BULK_TIMING
 #include "BlueSCSI_akai_bulk_probe.h"
 
 static void check(std::initializer_list<Bytes> chunks, const char *expected, unsigned writes)
@@ -91,6 +109,8 @@ int main()
     const Bytes ack = {0xf0, 0x7e, 0, 0x7f, 0, 0xf7};
     check({wait00, ack}, "DONE", 1);
     check({wait06, wait12, ack}, "DONE", 1);
+    assert(headerTiming == std::vector<int>({0, 20000, 3, 0, 2}));
+    assert(pcmTiming == std::vector<int>({0, 2, 1000, 2000}));
     check({{0xf0, 0x7e, 0, 0x7c, 0x12}, {0xf7, 0xf0, 0x7e, 0, 0x7f, 0, 0xf7}}, "DONE", 1);
     check({wait12}, "ERR bulk-header-ack -5; disable 0; pending=6 waits=1", 0);
     assert(now == 5000);
@@ -104,6 +124,26 @@ int main()
     check({waitFf, {0xf0, 0x7e, 0, 0x7f, 0xff, 0xf7}}, "ERR bulk-header-ack -6", 0);
     check({{0xf0, 0x7e, 0, 0x7c, 0xfe, 0xf7}}, "ERR bulk-header-ack -6", 0);
     puts("12 bulk header WAIT cases passed");
+
+    for (const Bytes &terminal : {ack, Bytes{}, Bytes{0xf0, 0x7e, 0, 0x7e, 0, 0xf7}})
+    {
+        replies = {wait06};
+        if (!terminal.empty()) replies.push_back(terminal);
+        nextReply = now = pcmWrites = disables = 0;
+        headerSent = false;
+        char reply[256] = {};
+        const auto result = akaiBulkPrepare(4, 1, 44100, false, reply, sizeof(reply), nullptr, nullptr, nullptr);
+        assert(headerSent && pcmWrites == 0 && nextReply == replies.size());
+        if (terminal == ack)
+        {
+            assert(result == 0 && disables == 0);
+            assert(akaiCommand(akaiDisable) == 0);
+        }
+        else
+            assert(result > 0 && disables == 1 &&
+                   strstr(reply, terminal.empty() ? "ERR bulk-header-ack -5" : "ERR bulk-header-ack -6"));
+    }
+    puts("Bulk preparation without PCM: ACK, timeout and NAK cases passed");
 
     AkaiBulkUpload upload;
     replies = {ack};
@@ -119,4 +159,26 @@ int main()
     upload.receive(true, true, invalid, strlen(invalid), 0, response, sizeof(response));
     assert(strstr(response, "ERR bulk-input") && !headerSent && pcmWrites == 1);
     puts("2 named Bulk header cases passed");
+
+    // Probe and streaming upload share PCM staging. Each command must send
+    // only its own bytes, including a short block after a full-size probe.
+    std::string probe = "06";
+    Bytes expectedPcm;
+    for (size_t i = 0; i < akaiBulkBytes / 2; ++i)
+    {
+        probe += "a57c";
+        expectedPcm.insert(expectedPcm.end(), {0xa5, 0x7c});
+    }
+    nextReply = 0;
+    akaiRunBulkProbe(probe.c_str(), response, sizeof(response));
+    assert(strcmp(response, "DONE\n") == 0 && sentPcm == expectedPcm && pcmWrites == 2);
+    assert(sentHeader[5] == 6);
+
+    nextReply = 0;
+    headerSent = false;
+    std::string shortUpload(input);
+    shortUpload.replace(shortUpload.size() - 4, 4, "3e81");
+    upload.receive(true, true, shortUpload.c_str(), shortUpload.size(), 0, response, sizeof(response));
+    assert(strcmp(response, "DONE\n") == 0 && sentPcm == Bytes({0x3e, 0x81}) && pcmWrites == 3);
+    puts("Shared Bulk PCM staging: full probe followed by short upload passed");
 }

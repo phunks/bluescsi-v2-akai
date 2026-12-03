@@ -1,11 +1,153 @@
 # USB CDC Protocol Reference
 
-## Framing
+USB CDC is the transport for both binary SCP1 and AKAI text commands. The
+text framing rules below do not apply to SCP1 binary messages. For the INI
+settings and build options, see [the firmware guide](firmware.md#build-and-install).
+
+## AKAI text framing
 
 - Send one uppercase command per line, terminated by LF (`\n`), not CRLF. When a command takes arguments, put one ASCII space after the command followed by lowercase hex without separators.
 - Names use the [AKAI SysEx character set](https://lakai.sourceforge.net/docs/s1000_sysex.html), not ASCII: `0–9` are codes 0–9, space is 10 (`0a` hex), `A–Z` are 11–36, and `# + - .` are 37–40 (`25 26 27 28` hex). Pad name fields to 12 bytes with `0a`. Lowercase hex is the CDC transport syntax; lowercase letters are not valid in AKAI names. The host tools show out-of-range readback codes as `?` rather than interpreting them as letters.
-- Wait for the complete LF-terminated reply before sending the next command, except for `CANCEL` as described below. Capability queries return a plain identifier or an `ERR` line. Metadata and PCM reads return `OK <hex>` or `ERR <reason>`, except `HWSTAT`, which returns `OK <JSON>` on success. Upload commands have their own progress responses.
+- Wait for the complete LF-terminated reply before sending the next command, except for `CANCEL` as described below. Capability queries return a plain identifier or an `ERR` line. Metadata and PCM reads return `OK <hex>` or `ERR <reason>`, except `HWSTAT` and `FWVER`, which return `OK <JSON>` on success. Upload commands have their own progress responses.
 - `PING` returns `AKAI-LIST-1` without accessing the sampler. SCSI operations described here require Initiator ID 7 and target the sampler at ID 6. Capability replies describe firmware features and settings, not sampler support.
+
+## Sharing one CDC port with SCP1
+
+With both `InitiatorAkaiCdcText=true` and `InitiatorScsiBridge=true`, each new
+CDC connection starts in ordinary AKAI command mode. To use SCP1, send
+`SCP1BEGIN\n` while idle and wait for exactly `OK SCP1-1\n` before sending
+binary frames. An active AKAI transfer refuses the switch. Do not pipeline
+across the switch or send text during SCP1.
+
+Finish SCP1 Bulk mode normally, then drop DTR and close the port. Reopen for
+AKAI text commands after firmware cleanup; don't queue commands during teardown.
+
+### Direct SCP1 (metadata and PCM reads)
+
+`Scp1Client::connect` expects a port already in SCP1 mode. Use
+`Scp1Client::connect_hybrid` when both firmware flags are enabled. After the
+switch, the Rust client uses SCP1 for inventory and PCM reads. Its direct
+upload APIs, which send both the sample header and PCM over SCP1, are
+deprecated. Metadata and PCM reads are not deprecated.
+Streaming PCM reads require a Pico build with `SCP1_WIDE_DATA_IN=ON` and
+`SCP1_PCM_STREAM_IN=ON`, and `InitiatorScsiBridgePIO=true` in the INI.
+
+SCP1 requests carry CDBs and any outgoing data; `SPR1` replies carry status and
+the transferred lengths. Streaming DATA IN returns raw PCM chunks in `SPD1`
+frames before the final `SPR1`. Treat the chunks as provisional until the
+command completes successfully. Capability probes (`CP32`, `CPI1`, `CAP1`)
+do not select the sampler. See the [Rust client guide](https://github.com/phunks/bluescsi-v2-akai/tree/main/rust/akai-client)
+for the API and the [hardware round-trip guide](bluescsi-akai-roundtrip.md)
+for the verified test scope.
+
+`SCP1BEGIN` itself issues no SCSI command. On a dedicated sampler bus,
+disconnecting SCP1 before successful AKAI mode exit may reset the whole SCSI
+bus, even between CDBs. Do not retry writes automatically.
+
+### Python compatibility paths
+
+For the Python CLI, `--hybrid list` stays in AKAI text mode. `--hybrid download`
+and `--hybrid benchmark` fetch sample metadata through AKAI text commands
+before switching to SCP1; these commands require target ID 6. Bulk setup,
+readiness polling and teardown are still SCP1 requests.
+
+### Split-control PCM upload (`SCP1WRITE`)
+
+Use this workflow for uploads. The Rust crate does not yet expose a high-level
+API for it.
+The Python CLI's `--hybrid upload …` defaults to split control and checks
+`SCP1WRITECAPS` and `BPSRWCAPS` before writing. With both INI flags and
+`InitiatorScsiBridgePIO=true`, compatible Pico firmware returns `SCP1WRITE-1`.
+The client checks the append slot, name and capacity over AKAI CDC before
+sending `SCP1WRITE <hex>`: slot (1 byte), frame count (3 bytes little-endian),
+rate (2 bytes little-endian) and the 12 encoded name bytes. Use exclusive
+control of the sampler; firmware does not repeat the host's append checks.
+
+`OK SCP1WRITE-1` means the sampler acknowledged the header. Send only
+matching Bulk PCM DATA OUT commands to target 6, never raw control CDBs or text.
+The final `SPR1` reports failure if Bulk exit fails; on success it also marks
+the return to AKAI CDC on the same connection. Wait for it before `SDAT` or
+binary PCM readback. On failure, close the connection and inspect sampler RAM;
+cleanup can reset the SCSI bus. Do not retry automatically.
+
+The old direct upload path requires `--legacy-direct` and prints a deprecation
+warning. `--split-control` remains accepted as an explicit alias for the
+default. This does not deprecate the underlying SCP1 protocol.
+
+With `--split-control --roundtrip-timing`, `upload_ms` is host time from
+preflight through the final successful write reply, `read_ms` is host time
+from header readback through full PCM verification, and `elapsed_ms` covers
+both. `upload_pcm_ms` and `read_pcm_ms` are Pico-side sums of PCM SCSI command
+durations, including the commands' selection and completion, not USB wire
+timings or the raw SCSI data-phase duration. They exclude Bulk setup/exit and
+readiness polling. The upload command duration can include USB backpressure
+while SCSI is waiting for more PCM. Use `--timing` as well for JSON.
+
+Timed readback requires `BPSRTCAPS` → `AKAI-BULK-STREAM-TIMED-1` and uses
+`BPSRT` with the same parameters and PCM framing as `BPSRW`. Only its final
+reply differs: `DONE PCM_US <decimal>`. After the successful split upload,
+`SCP1PCMTIME` returns `PCM_US <decimal>` once in AKAI CDC mode. The CLI reads
+that statistic after verification, outside the reported action times.
+
+## BlueSCSI firmware version
+
+Send `FWVER\n` while idle. It does not issue any SCSI command and works without a connected sampler, provided AKAI CDC mode is enabled. For example:
+
+```text
+OK {"firmware_version":"2026.08.18-dev","akai_firmware_version":"0.2.0","akai_patch_id":"0123456789abcdef0123456789abcdef01234567","akai_api_version":1,"bulk_timing":false}
+```
+
+- `firmware_version` is the upstream `BLUE_FW_VERSION` (`FW_VER_NUM` and `FW_VER_SUFFIX` in `src/BlueSCSI_config.h`), not the sampler OS. This repository pins the upstream source revision in `justfile`.
+- `akai_firmware_version` is this custom firmware's release number, maintained as `akaiFirmwareVersion` in the `BlueSCSI_akai_serial.h` section of `patches/bluescsi-akai.patch`.
+- `akai_patch_id` is the Git blob ID of `patches/bluescsi-akai.patch` at build time. The value above is illustrative. `just build-pico` and `just build-pico-bulk-timing` populate it, including for uncommitted patch changes. Direct CMake builds default to `unknown` unless an ID is provided. This identifies patch contents, not the complete binary or toolchain.
+- `akai_api_version` versions the `FWVER` response schema only; continue to use the individual CAPS queries for feature support. `bulk_timing` identifies a build with Bulk timing logs enabled.
+
+`FWVER` returns `ERR transfer-active` during an upload without cancelling it. Early `FWVER` replies omit `akai_firmware_version` and `akai_patch_id`; older firmware may return `ERR invalid-command`.
+
+The host equivalent is `bluescsi_akai_info.py PORT --firmware-version`. To read the sampler OS instead, use `--status`.
+
+## Experimental queued Bulk upload
+
+`BULKQCAPS` returns `AKAI-BULK-QUEUE-1` with `InitiatorAkaiBulkUpload=true` and Initiator ID 7. The old `BNHD` / `BDAT` protocol is unchanged. On the host, use `bulk-speed --queued --apply` to benchmark the new upload against ordinary `bulk-speed`; use a different unused Sample name and report path for each run.
+
+Each window contains exactly two PCM blocks (up to 4,096 bytes each), except when only one remains. Send the entire window before waiting for its single LF-terminated response:
+
+- First line of the first window: `BQHD <BNHD metadata and first PCM block in hex>`.
+- First line of later windows: `BQDT <8 lowercase hex digits for the zero-based PCM byte offset, then PCM hex>`.
+- Second line when the window contains two blocks: `BQNX <8 lowercase hex digits for the PCM byte offset, then PCM hex>`.
+
+BlueSCSI can drain the look-ahead line while polling for the sampler's header ACK or while SCSI is busy; it does not send any PCM to the sampler before the header ACK. Each window returns `ACK; received=N scsi_done=M` or, for the final window, `DONE; received=N scsi_done=M` after bulk-mode cleanup. The decimal offsets count the contiguous validated USB input and the PCM bytes in successful SCSI commands, respectively. On an error they can differ. They do not prove that an interrupted SCSI block left RAM unchanged, and the test CLI does not automatically retransmit, resume, or roll back. Wait for the window reply before sending more data, `CANCEL`, or another command. The existing timing log fields can overlap with each other in this mode; do not add CDC and SCSI durations to estimate wall time.
+
+## Experimental binary Bulk transport
+
+These are AKAI CDC commands, not SCP1 frames. In the Rust crate, the standalone `upload_pcm`, `download_pcm`, and `ReadMode` APIs are deprecated. Use `Scp1Client::download_pcm` for reads and `SCP1WRITE` split control for uploads.
+
+`BULKBCAPS` returns `AKAI-BULK-BINARY-1` on Initiator ID 7. The usual `BULKUPLOADCAPS` and `BULKREADCAPS` still determine whether each direction is enabled. Binary framing does not change the AKAI header ACK handling or the SCSI data block sizes. `bulk-speed --binary --apply` uses both binary directions and a maximum download size of 4 KiB per request. Use `--binary-8k` instead to compare with 8 KiB requests at the same upload settings. Host clients can call `upload_windows(..., binary=True)` and `read_binary_block(...)` in `tools/bluescsi_akai_bulk.py` with an open raw CDC port. The caller must handle sampler metadata, slot checks and capability negotiation.
+
+- Upload: send `BBHD <18-byte BNHD metadata in hex>\n` followed immediately by raw PCM for the first window. For later windows, send `BBDT <8 lowercase hex digits for the PCM byte offset>\n` followed immediately by raw PCM. Send exactly `min(8192, remaining PCM bytes)` per window, with **no trailing LF**. The window replies and cumulative offsets are the same as queued hex. Only send `CANCEL` between complete windows. If a window is rejected or truncated, stop, disconnect/reopen CDC before issuing commands (reboot BlueSCSI if it has not detected disconnect), and inspect sampler RAM before retrying. Never retry SCSI writes automatically.
+- Download: send `BPRW` with the same argument format as `BPCM`. Use at most 2,048 frames unless `BPR8CAPS` returns `AKAI-BULK-READ-8K-1`, which allows up to 4,096 frames (8 KiB) in one request. The firmware still reads the SCSI data in chunks of up to 2 KiB and requires the sampler to advertise exactly the requested total size. Success is `OK\n` followed by exactly `2 × frame count` raw bytes, with no trailing LF; failure returns `ERR` with no PCM and no automatic fallback. Read by length, not by delimiter, once the success header is received.
+
+## Experimental pipelined Bulk read
+
+With `InitiatorAkaiBulkRead=true` and Initiator ID 7, `BPSRCAPS` returns `AKAI-BULK-STREAM-1`. Send `BPSR` with the `BPRW` argument format, requesting 1–32,768 frames. The firmware alternates between two buffers, each holding up to 4,096 frames. Each SCSI window uses the existing Bulk read procedure (up to four 2 KiB SCSI data commands). Only fully validated windows are sent. The previous window is queued to USB while the next SCSI window is being prepared and read; the firmware services USB at SCSI polling opportunities, not during a blocking DATA IN routine.
+
+With the same guards, `BPSR4CAPS` returns `AKAI-BULK-STREAM-4K-1`. `BPSR4` takes the same arguments and is an opt-in experiment: it uses up to two 4 KiB SCSI `0E/80` commands per window, with no retry or fallback. The window size and USB pipeline are the same as `BPSR`. This capability indicates firmware support, not sampler compatibility.
+
+Both replies are a sequence of `OK\n` headers, each followed by exactly `2 × min(4096, remaining frames)` raw bytes, and a final `DONE\n`. A failed window produces an `ERR` line instead of that window or `DONE`; the client must discard all previously received windows for that request. Do not send any command while a stream is in progress. If USB disconnects or stalls before the reply is fully queued, reconnect before issuing another command. `read_binary_stream(...)` in the host library handles this framing (`scsi_4k=True` selects `BPSR4`). Use `bulk-stream-ab` to compare the two on a resident Sample without an upload.
+
+`BPSRWCAPS` returns `AKAI-BULK-STREAM-WIDE-1` under the same guards. Experimental `BPSRW` keeps the `BPSR4` command size but requests 16 KiB (8,192 frames) per sampler window, so its `OK\n` replies contain exactly `2 × min(8192, remaining frames)` PCM bytes. All other framing and failure rules are unchanged. Use `bulk-stream-ab --wide` to compare `BPSR4` and `BPSRW`; sampler compatibility with the larger request is not implied by the capability.
+
+`BPSRECAPS` returns `AKAI-BULK-STREAM-EARLY-1` under the same guards as `BPSRWCAPS`. `BPSRE` uses the same request arguments and SCSI operation sizes as `BPSRW`, but sends `OK\n` plus `2 × min(2048, remaining frames)` PCM bytes for each strictly completed SCSI data command. A short final block is allowed. All blocks remain provisional until `DONE\n`, which requires successful sampler-mode cleanup. An `ERR` may follow any complete block, including the last one; discard the entire request on error, missing `DONE`, or truncation. This mode does not accept raw SCSI commands. Compare it against `BPSRW` using `bulk-stream-ab --early`.
+
+The timing build emits one `Akai Bulk RX stream` summary per valid stream request. `scsi_us` sums full window calls; `command_us` covers PCM SCSI commands and includes `data_us`. `overlap_queued_bytes` counts reply bytes queued inside those calls (only previous-window bytes on `BPSRW`, possibly current-window blocks on `BPSRE`). `final_drain_us` measures how long the final drain takes to queue the remainder, not USB delivery completion. `windows` and `commands` count attempts; `bytes` counts PCM from successful data commands. Use `status=0 disable=0 usb_incomplete=0` for performance comparison.
+
+## Experimental PC-driven read CDB bridge
+
+With Bulk read enabled on initiator ID 7, `CDBCAPS` returns `AKAI-READ-CDB-1`. `CDB <12 lowercase hex digits>[<36 lowercase hex digits>]\n` sends a host-specified six-byte CDB to sampler ID 6. The optional bytes are allowed only for the 18-byte read request SysEx. An allowlist restricts the bridge to Bulk read mode enable/disable (`09`), queue polls (`0D`), the `RSPACK` read request (`0C`), and Bulk DATA IN (`0E/80`, at most 4096 bytes). No sample writes or arbitrary CDBs are supported.
+
+Each command returns `OK\n` followed by exactly the command's DATA IN length (0, 3, or the byte count encoded in `0E`), or one `ERR` line with no data. `ERR cdb-status N` reports the status from the strict SCSI executor. The host waits for each reply before sending another CDB; it owns readiness polling, window offsets, validated counts, and mode disable. Other operations are blocked during a CDB session. The bridge attempts to disable Bulk mode on CDC disconnect or after ten seconds without a new CDB; after timeout or a broken binary reply, reconnect before sending more commands. Do not automatically retry. `bulk-stream-ab --cdb` compares this stop-and-wait bridge with `BPSRE` using the same 16 KiB sampler requests and 4 KiB data commands. This is a baseline, not a queued CDB implementation.
+
+This text-command CDB bridge checks the read-only request envelope but does not interpret the sampler's sample index, frame offset, or window size. Those policies belong to the host. DATA IN lands directly in the aligned CDC response buffer and uses no intermediate PCM copy. This is not the SCP1 streaming path.
 
 ## Transfer cancellation
 
@@ -47,9 +189,11 @@ List indices are zero-based. Metadata payloads are AKAI SysEx bytes represented 
 
 `HWSTAT` sends only `RSTAT` (`0x00`). Firmware validates the device-0 `STAT` reply and its 15-byte S1000-style payload, then returns `OK <JSON>` with `sample_ram_total_bytes`, `sample_ram_free_bytes`, `stat_version_raw` (two bytes in wire order), and `boards` (`eb16`, `ib304f`, `ibm208p`, `simm`, `flash_rom`). RAM is reported as addressable sample memory (sample words × 2), not a physical SIMM inventory or a Flash ROM measurement. All board values in this version are `"unknown"`: `STAT` has no presence flags, and readable FX/routing/filter settings do not establish physical installation. No FX or filter probe or sampler setting write is performed. An unsupported layout, malformed reply, or transport failure returns `ERR`, not a report of absent hardware. No additional INI flag is required.
 
+The Python `bluescsi_akai_info.py --status` and `--hardware` outputs also include `os_version` (a string such as `"2.00"`), decoded on the host without changing the CDC replies. The 21-byte S1000-style `STAT` frame has minor and major version bytes at offsets 5 and 6, respectively (zero-based). Real S2000 replies use a major bias of 15 (`1e 10` → `1.30`, `00 11` → `2.00`); the tool subtracts 15 for major bytes at or above 15 and otherwise uses the byte as-is. `stat_version_raw` preserves the wire values, and `os_version` is `null` if the version is unavailable. The test CLIs read the version from `STAT` by default; `--os-version` optionally overrides the report label.
+
 ## Optional features
 
-Set only the required flag under `[SCSI]` and reboot. These flags default to off in the firmware, even though the example INI enables several of them. `InitiatorAkaiSerial=true` is required for all commands.
+`InitiatorAkaiCdcText=true` enables the features below by default. The former `InitiatorAkaiSerial` key is used only if the new key is absent. If SCP1 passthrough is also enabled, these features are available until the host explicitly switches the connection to SCP1. To disable a feature, add its flag with `=false` under `[SCSI]` and reboot. Existing explicit values are honored; older firmware required explicit `=true`. `InitiatorAkaiMultiRoutingWrite` also requires `InitiatorAkaiMultiWrite` to be enabled. Capability checks and command guards still apply.
 
 | Feature | Capability query → enabled reply | Commands | INI flag |
 | --- | --- | --- | --- |

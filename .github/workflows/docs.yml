@@ -11,13 +11,27 @@ permissions:
   contents: read
 
 concurrency:
-  group: firmware-docs-${{ github.event_name == 'pull_request' && github.ref || 'pages' }}
+  group: firmware-docs-${{ github.event_name == 'workflow_dispatch' && 'pages' || github.ref }}
   cancel-in-progress: false
 
 jobs:
+  dispatch:
+    name: Request documentation build on main
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      # Pages checks the run ref, not the ref passed to checkout.
+      - name: Dispatch documentation workflow on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run docs.yml --ref main --repo "$GITHUB_REPOSITORY"
+
   build:
     name: Build documentation
-    if: github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v') || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -48,14 +62,14 @@ jobs:
         run: just docs
 
       - name: Upload generated HTML
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: build/docs/html
 
   deploy:
     name: Deploy to GitHub Pages
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10

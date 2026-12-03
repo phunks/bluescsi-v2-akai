@@ -1,0 +1,9 @@
+[package]
+name = "bluescsi-akai-client"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "AKAI sampler metadata and PCM over an already-open BlueSCSI CDC connection"
+
+[lib]
+path = "src/lib.rs"

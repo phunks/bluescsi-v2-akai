@@ -44,13 +44,17 @@ jobs:
       - name: Build and package firmware
         shell: bash
         run: |
-          just build-pico | tee "$RUNNER_TEMP/build-pico.log"
+          just test-akai
+          just test-scsi-bridge
+          just test-scp1-usb-rx-slots
+          just build-pico-release | tee "$RUNNER_TEMP/build-pico.log"
           uf2=$(tail -n 1 "$RUNNER_TEMP/build-pico.log")
           test -s "$uf2"
           deps=$(dirname "$uf2")/_deps
           package=$(mktemp -d "$RUNNER_TEMP/pico-package.XXXXXX")
           mkdir -p release "$package/licenses"
           install -m 0644 "$uf2" "$package/BlueSCSI_AKAI_Pico.uf2"
+          install -m 0644 bluescsi-akai.example.ini bluescsi-passthrough.example.ini "$package/"
           install -m 0644 LICENSE "$package/LICENSE"
           install -m 0644 ext/bluescsi-v2/lib/SCSI2SD/COPYING "$package/licenses/SCSI2SD-COPYING.txt"
           install -m 0644 ext/bluescsi-v2/lib/SCSI2SD/gplv3.txt "$package/licenses/SCSI2SD-GPLv3.txt"
@@ -61,10 +65,10 @@ jobs:
           {
             printf 'Firmware source and build instructions\n\n'
             printf 'AKAI patch and build scripts: %s/%s/tree/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA"
-            printf 'Run just build-pico from that source checkout.\n'
+            printf 'Run just build-pico-release from that source checkout.\n'
             printf 'SdFat uses a moving upstream ref by default. To reproduce this release, check out\n'
             printf 'the SdFat commit listed below and pass -DFETCHCONTENT_SOURCE_DIR_SDFAT=/absolute/path/to/SdFat\n'
-            printf 'after the upstream BlueSCSI commit argument to just build-pico.\n\n'
+            printf 'after the upstream BlueSCSI commit argument to just build-pico-release.\n\n'
             for checkout in ext/bluescsi-v2 ext/pico-sdk ext/pico-sdk/lib/tinyusb "$deps/sdfat-src" "$deps/cueparser-src"; do
               remote=$(git -C "$checkout" remote get-url origin)
               revision=$(git -C "$checkout" rev-parse HEAD)
@@ -73,7 +77,7 @@ jobs:
           } > "$package/SOURCES.txt"
           archive="$PWD/release/BlueSCSI_AKAI_Pico.zip"
           rm -f "$archive"
-          (cd "$package" && zip -q -r "$archive" BlueSCSI_AKAI_Pico.uf2 LICENSE SOURCES.txt licenses)
+          (cd "$package" && zip -q -r "$archive" BlueSCSI_AKAI_Pico.uf2 bluescsi-akai.example.ini bluescsi-passthrough.example.ini LICENSE SOURCES.txt licenses)
           unzip -tq "$archive"
 
       - name: Upload firmware ZIP artifact

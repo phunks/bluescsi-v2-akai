@@ -155,12 +155,38 @@ build-pico rev=upstream_rev *cmake_args: (setup-bluescsi rev)
         echo "Invalid PICO_SDK_PATH: $PICO_SDK_PATH" >&2
         exit 1
     fi
+    if [[ "${AKAI_BULK_TIMING:-0}" == 1 ]]; then
+        out="$out/bulk-timing"
+        set -- "$@" -DAKAI_BULK_TIMING=ON
+    fi
     cmake -S "$PWD/{{source_dir}}" -B "$out" \
         -DPICO_SDK_PATH="$PICO_SDK_PATH" -DPICO_BOARD=pico \
-        -DBLUESCSI_TARGET=Pico -DCMAKE_BUILD_TYPE=Release "$@"
+        -DBLUESCSI_TARGET=Pico -DCMAKE_BUILD_TYPE=Release "$@" \
+        -DAKAI_PATCH_ID="$(git hash-object --no-filters patches/bluescsi-akai.patch)"
     cmake --build "$out" --parallel 4
     test -s "$out/BlueSCSI_Pico.uf2"
     printf '%s\n' "$out/BlueSCSI_Pico.uf2"
+
+# Build the supported 0.2.x release configuration for AKAI CDC and SCP1.
+build-pico-release rev=upstream_rev *cmake_args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just --justfile {{quote(justfile())}} build-pico "$@" \
+        -DSCP1_WIDE_DATA_IN=ON -DSCP1_PCM_STREAM_IN=ON \
+        -DSCP1_USB_IN_256=ON -DSCP1_USB_OUT_BYTES=1024 -DSCP1_USB_RX_FIFO_BYTES=2048 \
+        -DSCP1_USB_RX_SLOTS=ON -DSCP1_USB_RX_DIRECT_FIFO=ON -DSCP1_USB_RX_WORD_COPY=ON \
+        -DSCP1_USB_RX_SKIP_EMPTY_READ=ON -DSCP1_USB_RX_TIMING=ON \
+        -DSCP1_USB_RX_FIFO_WAIT=ON -DSCP1_USB_RX_STAGING_STATS=ON \
+        -DSCP1_PIO_OUT_CHAIN=ON -DSCP1_PIO_OUT_HW_PARITY=ON -DSCP1_PIO_OUT_MSG_JMP=ON \
+        -DSCP1_PIO_OUT_4K=OFF -DSCP1_USB_RX_IRQ_TIMING=OFF -DSCP1_USB_RX_DOUBLE_BUFFER=OFF \
+        -DSCP1_USB_RX_DISCARD=OFF -DSCP1_USB_RX_DISCARD_NO_COPY=OFF \
+        -DSCP1_USB_RX_RING_TEST=OFF -DSCP1_USB_RX_RING_DMA=OFF -DSCP1_USB_RX_RING_PIO=OFF
+
+# Build a separate UF2 with AKAI Bulk timing logs enabled.
+build-pico-bulk-timing rev=upstream_rev *cmake_args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    AKAI_BULK_TIMING=1 just --justfile {{quote(justfile())}} build-pico "$@"
 
 # Generate the English firmware manual and source reference.
 docs rev=upstream_rev:
@@ -213,3 +239,118 @@ test-akai rev=upstream_rev: (setup-bluescsi rev)
     "${CXX:-c++}" -std=c++17 -I"$PWD/{{source_dir}}/src" \
         tests/test_akai_hardware.cpp -o build/test_akai_hardware
     ./build/test_akai_hardware
+
+# Exercise the independent raw SCSI bridge without USB or a sampler.
+test-scsi-bridge rev=upstream_rev: (setup-bluescsi rev)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd {{quote(root_dir)}}
+    mkdir -p build
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -I"$PWD/{{source_dir}}/src" \
+        tests/test_scsi_bridge.cpp -o build/test_scsi_bridge
+    ./build/test_scsi_bridge
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -DSCP1_WIDE_DATA_IN -I"$PWD/{{source_dir}}/src" \
+        tests/test_scsi_bridge.cpp -o build/test_scsi_bridge_wide_in
+    ./build/test_scsi_bridge_wide_in
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -DSCP1_WIDE_DATA_IN -DSCP1_USB_IN_SLOTS_TEST -I"$PWD/{{source_dir}}/src" \
+        tests/test_scsi_bridge.cpp -o build/test_scsi_bridge_usb_in_slots
+    ./build/test_scsi_bridge_usb_in_slots
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -DSCP1_WIDE_DATA_IN -DSCP1_USB_IN_SLOTS_TEST -DSCP1_USB_IN_SLOTS_DIRECT -I"$PWD/{{source_dir}}/src" \
+        tests/test_scsi_bridge.cpp -o build/test_scsi_bridge_usb_in_slots_direct
+    ./build/test_scsi_bridge_usb_in_slots_direct
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -DSCP1_WIDE_DATA_IN -DSCP1_USB_IN_SLOTS_TEST -DSCP1_USB_IN_SLOTS_DIRECT -DSCP1_USB_IN_SLOTS_NO_ZLP -I"$PWD/{{source_dir}}/src" \
+        tests/test_scsi_bridge.cpp -o build/test_scsi_bridge_usb_in_slots_no_zlp
+    ./build/test_scsi_bridge_usb_in_slots_no_zlp
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -DSCP1_WIDE_DATA_IN -DSCP1_DISCARD_RAW_SLOTS -I"$PWD/{{source_dir}}/src" \
+        tests/test_scsi_bridge.cpp -o build/test_scsi_bridge_raw_store
+    ./build/test_scsi_bridge_raw_store
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -DSCP1_WIDE_DATA_IN -DSCP1_DISCARD_RAW_SLOTS -DSCP1_DISCARD_RAW_VERIFY -I"$PWD/{{source_dir}}/src" \
+        tests/test_scsi_bridge.cpp -o build/test_scsi_bridge_raw_verify
+    ./build/test_scsi_bridge_raw_verify
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -DSCP1_WIDE_DATA_IN -DSCP1_DISCARD_RAW_SLOTS -DSCP1_DISCARD_RAW_PCM -I"$PWD/{{source_dir}}/src" \
+        tests/test_scsi_bridge.cpp -o build/test_scsi_bridge_raw_pcm
+    ./build/test_scsi_bridge_raw_pcm
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -DSCP1_WIDE_DATA_IN -DSCP1_PCM_STREAM_IN -I"$PWD/{{source_dir}}/src" \
+        tests/test_scsi_bridge.cpp -o build/test_scsi_bridge_pcm_in
+    ./build/test_scsi_bridge_pcm_in
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -DSCP1_PIO_OUT_4K -I"$PWD/{{source_dir}}/src" \
+        tests/test_scsi_bridge.cpp -o build/test_scsi_bridge_4k
+    ./build/test_scsi_bridge_4k
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -DSCP1_PIO_OUT_CHAIN -I"$PWD/{{source_dir}}/src" \
+        tests/test_scsi_bridge.cpp -o build/test_scsi_bridge_chain
+    ./build/test_scsi_bridge_chain
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -DSCP1_PIO_OUT_CHAIN -DSCP1_PIO_OUT_HW_PARITY -I"$PWD/{{source_dir}}/src" \
+        tests/test_scsi_bridge.cpp -o build/test_scsi_bridge_hw_parity
+    ./build/test_scsi_bridge_hw_parity
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -DSCP1_PIO_OUT_CHAIN -DSCP1_PIO_OUT_HW_PARITY -DSCP1_USB_RX_TIMING -I"$PWD/{{source_dir}}/src" \
+        tests/test_scsi_bridge.cpp -o build/test_scsi_bridge_usb_rx
+    ./build/test_scsi_bridge_usb_rx
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -DSCP1_PIO_OUT_CHAIN -DSCP1_PIO_OUT_HW_PARITY -DSCP1_USB_RX_TIMING -DSCP1_USB_RX_SKIP_EMPTY_READ -I"$PWD/{{source_dir}}/src" \
+        tests/test_scsi_bridge.cpp -o build/test_scsi_bridge_usb_rx_skip_empty
+    ./build/test_scsi_bridge_usb_rx_skip_empty
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -DSCP1_PIO_OUT_CHAIN -DSCP1_PIO_OUT_HW_PARITY -DSCP1_USB_RX_TIMING -DSCP1_USB_RX_SKIP_EMPTY_READ -DSCP1_USB_RX_FIFO_WAIT -DSCP1_USB_RX_STAGING_STATS -I"$PWD/{{source_dir}}/src" \
+        tests/test_scsi_bridge.cpp -o build/test_scsi_bridge_usb_rx_fifo_wait
+    ./build/test_scsi_bridge_usb_rx_fifo_wait
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -DSCP1_PIO_OUT_CHAIN -DSCP1_PIO_OUT_HW_PARITY -DSCP1_USB_RX_TIMING -DSCP1_USB_RX_SKIP_EMPTY_READ -DSCP1_USB_RX_FIFO_WAIT -DSCP1_USB_RX_STAGING_STATS -DSCP1_USB_RX_RING_TEST -I"$PWD/{{source_dir}}/src" \
+        tests/test_scsi_bridge.cpp -o build/test_scsi_bridge_usb_ring
+    ./build/test_scsi_bridge_usb_ring
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -DSCP1_PIO_OUT_CHAIN -DSCP1_PIO_OUT_HW_PARITY -DSCP1_USB_RX_TIMING -DSCP1_USB_RX_SKIP_EMPTY_READ -DSCP1_USB_RX_FIFO_WAIT -DSCP1_USB_RX_STAGING_STATS -DSCP1_USB_RX_RING_TEST -DSCP1_USB_RX_RING_DMA -I"$PWD/{{source_dir}}/src" \
+        tests/test_scsi_bridge.cpp -o build/test_scsi_bridge_usb_ring_dma
+    ./build/test_scsi_bridge_usb_ring_dma
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -DSCP1_PIO_OUT_CHAIN -DSCP1_PIO_OUT_HW_PARITY -DSCP1_USB_RX_TIMING -DSCP1_USB_RX_SKIP_EMPTY_READ -DSCP1_USB_RX_FIFO_WAIT -DSCP1_USB_RX_STAGING_STATS -DSCP1_USB_RX_RING_TEST -DSCP1_USB_RX_RING_DMA -DSCP1_USB_RX_RING_PIO -I"$PWD/{{source_dir}}/src" \
+        tests/test_scsi_bridge.cpp -o build/test_scsi_bridge_usb_ring_pio
+    ./build/test_scsi_bridge_usb_ring_pio
+    PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools -p test_bluescsi_akai_passthrough.py
+
+# Exercise the fixed CDC RX slots on the host.
+test-scp1-usb-rx-slots rev=upstream_rev: (setup-bluescsi rev)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd {{quote(root_dir)}}
+    mkdir -p build
+    "${CC:-cc}" -std=c11 -Wall -Wextra -DBLUESCSI_CDC_OUT_BYTES=1024 -I"$PWD/{{source_dir}}/src" \
+        tests/test_scp1_usb_rx_slots.c -o build/test_scp1_usb_rx_slots
+    ./build/test_scp1_usb_rx_slots
+
+# Exercise the direct RX FIFO helpers against the pinned TinyUSB FIFO on the host.
+test-scp1-usb-rx-direct-fifo rev=upstream_rev: (setup-bluescsi rev) setup-pico-sdk
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd {{quote(root_dir)}}
+    mkdir -p build
+    tinyusb="$PWD/{{pico_sdk_dir}}/lib/tinyusb/src"
+    for bytes in 256 512 1024; do
+        exe="build/test_scp1_usb_rx_direct_fifo_$bytes"
+        "${CC:-cc}" -std=c11 -Wall -Wextra -DCFG_TUSB_MCU=OPT_MCU_NONE -DTUP_DCD_ENDPOINT_MAX=8 \
+            -DBLUESCSI_CDC_OUT_BYTES="$bytes" -I"$tinyusb" -I"$PWD/{{source_dir}}/src" \
+            tests/test_scp1_usb_rx_direct_fifo.c "$tinyusb/common/tusb_fifo.c" -o "$exe"
+        "$exe"
+    done
+
+# Exercise aligned and unaligned CDC OUT copies without USB hardware.
+test-scp1-usb-rx-word-copy rev=upstream_rev: (setup-bluescsi rev)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd {{quote(root_dir)}}
+    mkdir -p build
+    "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -I"$PWD/{{source_dir}}/src" \
+        tests/test_scp1_usb_rx_word_copy.c -o build/test_scp1_usb_rx_word_copy
+    ./build/test_scp1_usb_rx_word_copy
+
+test-scp1-usb-rx-pair rev=upstream_rev: (setup-bluescsi rev)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd {{quote(root_dir)}}
+    mkdir -p build
+    "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -I"$PWD/{{source_dir}}/src" \
+        tests/test_scp1_usb_rx_pair.c -o build/test_scp1_usb_rx_pair
+    ./build/test_scp1_usb_rx_pair
+
+test-scp1-usb-rx-irq-timing rev=upstream_rev: (setup-bluescsi rev)
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd {{quote(root_dir)}}
+    mkdir -p build
+    "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -I"$PWD/{{source_dir}}/src" \
+        tests/test_scp1_usb_rx_irq_timing.c -o build/test_scp1_usb_rx_irq_timing
+    ./build/test_scp1_usb_rx_irq_timing

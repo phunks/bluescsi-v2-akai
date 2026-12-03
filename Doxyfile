@@ -1028,6 +1028,7 @@ WARN_LOGFILE           =
 
 INPUT                  = docs/firmware.md \
                          docs/cdc-protocol.md \
+                         docs/bluescsi-akai-roundtrip.md \
                          ext/bluescsi-v2/src \
                          ext/bluescsi-v2/lib/BlueSCSI_platform_RP2MCU/BlueSCSI_platform.h
 
@@ -1060,6 +1061,7 @@ INPUT_FILE_ENCODING    =
 # processed.
 
 FILE_PATTERNS          = BlueSCSI_akai_*.h \
+                         BlueSCSI_scsi_bridge.h \
                          BlueSCSI_initiator.cpp \
                          BlueSCSI_initiator.h
 

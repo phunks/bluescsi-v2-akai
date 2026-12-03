@@ -1,6 +1,43 @@
-# BlueSCSI USB CDC hardware round-trip tests
+# BlueSCSI AKAI hardware round-trip tests
 
-This guide targets the S2000 and S3000XL. You can also select the CD3000XL for comparison. The `--model` and `--os-version` options record the values you checked on the sampler; they do not detect them automatically.
+## Direct SCP1: verify an append with the Rust client
+
+Use the [SCP1 build and INI settings](firmware.md#build-and-install) and the
+[`bluescsi-akai-client` crate](https://github.com/phunks/bluescsi-v2-akai/tree/main/rust/akai-client). On a fresh raw
+CDC port, use `Scp1Client::connect(port, 6)` for SCP1-only firmware settings,
+or `Scp1Client::connect_hybrid(port, 6)` when AKAI text commands are enabled
+alongside SCP1. Hybrid's `SCP1BEGIN` only switches the protocol; the operations
+below all use SCP1. They do not use `SCP1WRITE` or `BPSRT`.
+
+1. Run `list_samples()` first for a read-only connection and sampler check.
+2. With exclusive access to the sampler and backed-up data, call
+   `append_sample(name, 22050, pcm)` with a unique test name and 65,536 raw
+   mono 16-bit little-endian PCM bytes (32,768 frames, no WAV header).
+3. Success returns the new slot after header verification and comparison of
+   every PCM byte read back. The test sample remains in RAM. On failure,
+   close the connection and inspect RAM before retrying; do not retry automatically.
+
+**Recorded hardware run (2026-12-01):** The RP2040 build with
+`SCP1_WIDE_DATA_IN=ON`, `SCP1_PCM_STREAM_IN=ON` and patch ID
+`c65f9f4df29cd0eeb04edb8cb0f234894dbe1de8` passed a 64 KiB append in
+**517.382 ms** after connecting via `SCP1BEGIN`. Both the header and all
+65,536 PCM bytes matched; USB CDC stayed connected. The build predates the
+`InitiatorAkaiCdcText` rename. The log does not record sampler model or OS.
+
+This is one host-side `append_sample()` measurement, including its own
+inventory/capacity checks, Bulk setup and exit, write, and verified readback.
+It excludes the initial connection and separate `list_samples()` call. It is
+not upload-only or download-only throughput, a USB/PIO benchmark, or a
+measurement of the release UF2. Report those metrics separately if measured.
+
+## AKAI text protocol: sampler feature tests
+
+The Python suites below check the older firmware-driven AKAI text path, not
+direct SCP1. Enable `InitiatorAkaiCdcText=true` (or `InitiatorAkaiSerial=true`
+on builds before the rename). Select `--model` manually for the connected
+sampler. The CLIs read the OS version from `STAT`; `--os-version` is an
+optional override. If unavailable, the report records no OS version without
+changing the test behavior.
 
 ## Compare samplers with the same write suite
 
@@ -10,7 +47,7 @@ Use `tools/bluescsi_akai_hardware_suite.py` to run the same stages on a CD3000XL
 
 | Sampler | OS | Result with `--apply` |
 | --- | --- | --- |
-| S2000 | 1.02 | All seven standard stages passed (`summary.complete: true`). |
+| S2000 | 1.02, 2.0 | All seven standard stages passed (`summary.complete: true`). |
 | CD3000XL | 1.52 | All seven standard stages passed (`summary.complete: true`). |
 
 Both successful runs changed and restored the existing Program assignment on Part 1 via SCSI. These results do not establish support for assigning a Program to an empty Part: a separate CD3000XL run created the test Program but Part 2 remained empty after the SCSI Program Change.
@@ -24,8 +61,8 @@ Before running, back up RAM, close other clients, and select **Multi** mode on t
 ```sh
 # Run from the repository root. Set PORT and use the OS displayed on the connected unit.
 SUITE="$PWD/tools/bluescsi_akai_hardware_suite.py"
-python3 "$SUITE" "$PORT" --model CD3000XL --os-version 1.52 --apply
-python3 "$SUITE" "$PORT" --model S2000 --os-version 1.02 --apply
+python3 "$SUITE" "$PORT" --model CD3000XL --apply
+python3 "$SUITE" "$PORT" --model S2000 --apply
 ```
 
 Run only the line for the connected model. With `--apply`, the suite waits for you to select **Multi** on the front panel and type `MULTI` in an interactive terminal before opening the serial port. It cannot detect the panel mode. Enter alone or Ctrl-C cancels without connecting; piped input is not accepted. Omit `--apply` for a read-only preflight without confirmation; the rename and link stages need fixtures created during an applied run and are `not-run` in preflight. If no eligible assignment Part is found, the report lists the rejected Parts and reasons, marks assignment `not-run`, and continues with the other stages. The command still exits nonzero to indicate incomplete coverage.
@@ -54,15 +91,13 @@ The printed report path contains a JSONL log with model, OS and a per-stage stat
 TOOL="$PWD/tools/bluescsi_akai_roundtrip.py"  # Run from the repository root.
 PORT=/dev/cu.usbmodem1234561                 # Replace with your serial port.
 MODEL=S2000                                 # Change this for the S3000XL.
-printf 'Sampler OS version: '
-read -r AKAI_OS
 RUN=$(mktemp -d /tmp/akai-roundtrip.XXXXXX)
 
-python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model "$MODEL" \
   --report "$RUN/baseline.jsonl" baseline --sample ROUNDTRIP --program 'VST WORK'
 
 # Read all addressable Samples, Programs, and Keygroups in RAM without writing.
-python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model "$MODEL" \
   --report "$RUN/scan.jsonl" scan
 ```
 
@@ -74,11 +109,11 @@ Prepare a disposable Sample named `ROUNDTRIP` and a Program that meet the requir
 
 ```sh
 # Check firmware capabilities, test data, and planned values without writing.
-python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model "$MODEL" \
   --report "$RUN/suite-preflight.jsonl" suite --sample ROUNDTRIP
 
 # After preflight passes, run the full read/write test.
-python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model "$MODEL" \
   --report "$RUN/suite.jsonl" suite --sample ROUNDTRIP --apply
 ```
 
@@ -91,10 +126,10 @@ The expanded coverage has been tested with host-side mocks. The table below list
 With a UF2 that supports `PSETCAPS2` and `KSETCAPS`, use `--program` to select an **existing disposable Program** and the zero-based `--keygroup` option to select one of its Keygroups. For example, to test the second Keygroup of `RT MULTI`, which must have at least two:
 
 ```sh
-python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model "$MODEL" \
   --report "$RUN/multi-preflight.jsonl" suite --phase settings \
   --sample ROUNDTRIP --program 'RT MULTI' --keygroup 1
-python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model "$MODEL" \
   --report "$RUN/multi-suite.jsonl" suite --phase settings \
   --sample ROUNDTRIP --program 'RT MULTI' --keygroup 1 --apply
 ```
@@ -106,10 +141,10 @@ The suite reads back and restores the selected Program settings written with `PS
 Add `--multi-part 2` to change, read back, and restore transpose and tuning on the **second Multi Part** after the Program and Keygroup tests. Parts are numbered from 1 and are independent of `--keygroup 1`. `--multi-routing` adds individual output tests, and `--multi-fx` adds FX Bus and Send tests. You can omit `--multi-fx` if you do not have an EB16. These tests verify settings, not audio output.
 
 ```sh
-python3 "$TOOL" "$PORT" --model CD3000XL --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model CD3000XL \
   --report "$RUN/multi-preflight.jsonl" suite --phase settings \
   --sample ROUNDTRIP --program 'RT MULTI' --keygroup 1 --multi-part 2
-python3 "$TOOL" "$PORT" --model CD3000XL --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model CD3000XL \
   --report "$RUN/multi-suite.jsonl" suite --phase settings \
   --sample ROUNDTRIP --program 'RT MULTI' --keygroup 1 --multi-part 2 --apply
 ```
@@ -129,8 +164,8 @@ For both previews and writes, `multi-assignment` and `suite` with Program assign
 If you pass neither a Part nor a Program name to `multi-assignment`, it selects a Part it can restore, an existing Program with at least one Keygroup, and an unused MIDI Program number. The source Program can have several Keygroups; only its header and Keygroup 0 are used as a read-only template. `PNEW` and `KNEW` create a temporary Program with no Sample assignments. After assignment and restoration are verified, `PDEL` deletes only that temporary Program. Set `InitiatorAkaiMultiAssign=true`, `InitiatorAkaiWorkCreate=true`, and `InitiatorAkaiProgramDelete=true` under `[SCSI]`, and put the sampler in Multi mode. The test does not write if restoration is impossible (for example, if every Part is empty). It does not modify Sample or existing Program headers.
 
 ```sh
-python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" multi-assignment
-python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" multi-assignment --apply
+python3 "$TOOL" "$PORT" --model "$MODEL" multi-assignment
+python3 "$TOOL" "$PORT" --model "$MODEL" multi-assignment --apply
 ```
 
 If you omit `--report`, the report is saved to `/tmp/bluescsi-multi.*/report.jsonl`. Use `multi-assignment 2` to select only the Part, or `multi-assignment 2 'EXISTING NAME'` to use an existing Program instead of creating a temporary one.
@@ -171,12 +206,12 @@ For model comparisons, `LKXF` and `RKXF` log a `settings-observation` with the o
 ```sh
 WAV="$PWD/tests/sine_mono_22050.wav"  # Run from the repository root.
 # The included WAV is mono 16-bit PCM at 22,050 Hz; no --channel is needed.
-python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model "$MODEL" \
   --report "$RUN/provision-preflight.jsonl" provision-suite \
   --wav "$WAV" --sample ROUNDTRIP --program 'RT MULTI' --keygroup 1 --multi-part 1
 
 # Once preflight passes, use the same options with a new report name and --apply.
-python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model "$MODEL" \
   --report "$RUN/provision-suite.jsonl" provision-suite \
   --wav "$WAV" --sample ROUNDTRIP --program 'RT MULTI' --keygroup 1 --multi-part 1 --apply
 ```
@@ -185,12 +220,51 @@ python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" \
 
 ## Compare Bulk reads with SDS
 
+### Measure legacy AKAI CDC Bulk upload and download speed
+
+With `InitiatorAkaiBulkUpload=true` and `InitiatorAkaiBulkRead=true` under `[SCSI]`, reboot and run from the repository root. Set `MODEL` and `PORT` as in the examples above.
+
+```sh
+python3 "$PWD/tools/bluescsi_akai_roundtrip.py" "$PORT" --model "$MODEL" \
+  --report "$PWD/bulk-speed.jsonl" bulk-speed --apply
+```
+
+`bulk-speed` defaults to `tests/sine_mono_22050.wav` (3,003 frames, 6,006 PCM bytes). Omit `--apply` for a read-only preflight. With `--apply`, it appends a RAM Sample named `BULK SPEED`, then times the Bulk readback and compares it byte-for-byte with the WAV. Do not edit RAM from the front panel or another client during the test. No automatic deletion is performed, even after failure. To rerun, use a fresh report path and `--sample 'BULK SPEED 2'`, or remove the disposable Sample manually first.
+
+The default hex-mode KiB/s uses decoded PCM bytes divided by host elapsed time: `BNHD` through `DONE` for upload and all `BPCM` requests and replies for download. It includes USB CDC, hex conversion, command latency and SCSI, but excludes the WAV file read, capability checks, metadata checks and PCM comparison. This measures short transfers on the legacy path; do not compare it directly with the verified SCP1 append above or with USB-only timings.
+
+#### Measure the SCSI data phase separately
+
+Run `just build-pico-bulk-timing` to build a separate `bulk-timing/BlueSCSI_Pico.uf2` for the original RP2040 Pico. Flash it on the **BlueSCSI**, not the sampler. Run `bulk-speed` as above, or use `bulk-read` on a resident Sample for a read-only run. Wait a few seconds for BlueSCSI to save the log, then power off before removing the SD card and read `log.txt`:
+
+```sh
+grep 'Akai Bulk' /Volumes/BLUESCSI/log.txt  # Adjust the SD card mount path.
+```
+
+- `TX header`: `ack_us` measures from the start of ACK polling after the header command returns. `waits` counts explicit AKAI SysEx WAIT messages; `empty_polls` counts polls that returned no bytes. The two counts are not interchangeable.
+- `TX PCM` and `RX`: `data_us` times the actual SCSI DATA OUT/IN routines, including pacing by either side. `command_us` also includes selection, command/status and bus cleanup for the PCM command(s). Use successful log rows only (`status=0` and, for RX, `disable=0`). For the PCM data-phase rate, divide `sum(bytes) × 1,000,000` by `sum(data_us) × 1024` to get KiB/s. This is not a logic-analyzer measurement of the bus signal rate.
+- `RX`: `ready_us` includes the readiness polls and their delays; `hex_us` covers reply encoding and `total_us` covers the complete request through normal-mode restoration, before USB reply queuing.
+- `RX CDC`: `queue_us` is elapsed firmware time until all reply bytes have been queued to TinyUSB, not the time until the last byte reaches the PC. The host benchmark still measures end-to-end time. Keep debug logging off during comparisons; log writes can perturb host timings.
+
+#### Compare 2 KiB and 4 KiB SCSI commands without uploading
+
+To compare the legacy AKAI CDC read modes, use a build that advertises `BPSRCAPS` and `BPSR4CAPS`, enable `InitiatorAkaiBulkRead=true`, and set `REFERENCE_WAV` to the reference WAV for a uniquely named sample already in RAM. Timing logs on the Pico are optional; do not change sampler RAM during the run.
+
+```sh
+python3 "$TOOL" "$PORT" --model "$MODEL" --report "$RUN/bulk-stream-ab.jsonl" \
+  bulk-stream-ab --sample 'STREAM TEST' --wav "$REFERENCE_WAV"
+```
+
+This is read-only; it records `FWVER`, the OS version reported by `STAT`, and both streaming capabilities. It alternates `BPSR` (2 KiB SCSI commands) and `BPSR4` (4 KiB) five times each, with the same 8 KiB windows and USB pipeline. Each read must match the WAV byte-for-byte and leave the sample list/header unchanged. A failure stops the run without a retry or fallback. The report includes the host medians and PCM SHA-256. For SD-side details, share only representative `Akai Bulk RX stream` lines for each mode, not the full log (`grep 'Akai Bulk RX stream' /Volumes/BLUESCSI/log.txt`).
+
+### Verify Bulk readback against SDS
+
 The full `suite`, `suite --phase sample`, and `provision-suite` check `BULKREADCAPS` before the first write. With `--apply`, they verify the target Sample as described below before Trim or XSET testing. They also compare the WAV when you pass `--reference-wav` or run `provision-suite`. A mismatch stops later settings tests. `--phase settings` does not require Bulk reads. To test reads alone, use `bulk-read`:
 
 Flash a UF2 that supports Bulk reads, set `InitiatorAkaiBulkRead=true` under `[SCSI]` on the SD card, and reboot. `bulk-read` does not write to RAM and does not require `--apply`. Choose a uniquely named existing Sample with 1–32,768 frames, ideally a non-silent waveform longer than 2,048 frames. Do not edit RAM from the sampler or another application during the test.
 
 ```sh
-python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model "$MODEL" \
   --report "$RUN/bulk-read.jsonl" bulk-read --sample ROUNDTRIP
 ```
 
@@ -201,9 +275,9 @@ The test reads all data separately using `BPCM` (Bulk) and `PCM` (SDS), verifies
 Set `InitiatorAkaiSampleEdit=true` and use a UF2 that supports `XSETCAPS`. Choose a disposable mono Sample with all loops off, no stereo link, a playback range of at least 17 frames, and at most 32,768 frames total. The Sample can already be trimmed. Without `--apply`, the test reads the current header and shows the proposed header without writing to the sampler.
 
 ```sh
-python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model "$MODEL" \
   --report "$RUN/xset-preflight.jsonl" xset-suite --sample ROUNDTRIP
-python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model "$MODEL" \
   --report "$RUN/xset-suite.jsonl" xset-suite --sample ROUNDTRIP --apply
 ```
 
@@ -214,7 +288,7 @@ After editing basic settings, the test sets loops 1–4 together (Dwell values o
 Prepare a disposable mono Sample of 64–32,768 frames. Use the full playback range, with no loop (Loop 1 initially has AT=0, length=0 or 1, and Dwell=0), and **confirm on the sampler that there is no stereo pair**. The CLI accepts only `SSPAIR` values of `0000` or `ffff` and does not modify this field. If possible, use a known 16-bit PCM WAV that is not all zeros, and pass the original file with `--reference-wav`.
 
 ```sh
-python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model "$MODEL" \
   --report "$RUN/sample.jsonl" sample --sample ROUNDTRIP --apply
 ```
 
@@ -230,12 +304,10 @@ If you cannot set AT to `0` from the sampler, use `clear-loop --sample ROUNDTRIP
 
 ### Start with the S2000's current OS
 
-Do not update the sampler OS for the initial comparison. Power off both devices before reconnecting the SCSI cable. Keep the same BlueSCSI UF2 and INI, and check the OS version on the S2000's display. Set `AKAI_OS` to **the S2000's version** before running the command below. Omit `--sample ROUNDTRIP` if no test Sample with that name exists.
+Do not update the sampler OS for the initial comparison. Power off both devices before reconnecting the SCSI cable. Keep the same BlueSCSI UF2 and INI. Omit `--sample ROUNDTRIP` if no test Sample with that name exists.
 
 ```sh
-printf 'S2000 OS version: '
-read -r AKAI_OS
-python3 "$TOOL" "$PORT" --model S2000 --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model S2000 \
   --report "$RUN/s2000-baseline.jsonl" baseline --sample ROUNDTRIP
 ```
 
@@ -246,25 +318,25 @@ python3 "$TOOL" "$PORT" --model S2000 --os-version "$AKAI_OS" \
 If the Zone is empty, the test assigns the existing `ROUNDTRIP` Sample from RAM and reads back Velocity `0–127` and Pan `0`. It does not transfer PCM. The assignment stays in place, and occupied Zones are never overwritten.
 
 ```sh
-python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model "$MODEL" \
   --report "$RUN/zone2-assignment.jsonl" assign-zone2 --sample ROUNDTRIP --apply
 ```
 
 ```sh
-python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model "$MODEL" \
   --report "$RUN/attack.jsonl" settings attack 70 --apply
-python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model "$MODEL" \
   --report "$RUN/lfo.jsonl" settings lfo1-rate 30 --apply
-python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model "$MODEL" \
   --report "$RUN/output.jsonl" settings output-raw 0 --apply
 ```
 
 These examples edit a named Program and its second Keygroup. Start with a copy of saved data.
 
 ```sh
-python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model "$MODEL" \
   --report "$RUN/bass-kg1.jsonl" settings attack 70 --program 'BASS TEST' --keygroup 1 --apply
-python3 "$TOOL" "$PORT" --model "$MODEL" --os-version "$AKAI_OS" \
+python3 "$TOOL" "$PORT" --model "$MODEL" \
   --report "$RUN/bass-level.jsonl" settings program-level 80 --program 'BASS TEST' --apply --retain
 ```
 
