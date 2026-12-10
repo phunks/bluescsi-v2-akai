@@ -77,6 +77,13 @@ impl<'a, P: Read + Write + ?Sized> Scp1Client<'a, P> {
         Ok(client)
     }
 
+    /// Switch a fresh idle Hybrid CDC port to SCP1 and connect without probing PCM.
+    /// The caller still owns the port and must drop DTR and close it before using text again.
+    pub fn connect_hybrid_metadata(port: &'a mut P, target: u8) -> io::Result<Self> {
+        Self::switch_to_scp1(port, target)?;
+        Self::connect_metadata(port, target)
+    }
+
     /// Obtain the validated base capabilities, plus the PCM mode if already
     /// negotiated, for adapters that temporarily release the client borrow.
     pub fn base_capabilities(&mut self) -> io::Result<Scp1Capabilities> {

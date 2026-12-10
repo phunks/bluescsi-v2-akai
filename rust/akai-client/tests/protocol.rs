@@ -2,7 +2,8 @@
 
 use bluescsi_akai_client::{
     probe_timed_pcm, read_timed_pcm_window, AkaiTextClient, AppendProgress, GroupedSampleEntry,
-    SampleListEntry, SampleMemory, Scp1Client,
+    MultiPage, PanelMode, PanelPage, PanelState, ProgramEditPage, SampleListEntry, SampleMemory,
+    Scp1Client, SinglePage,
 };
 use std::fmt::Write as _;
 use std::io::{self, Cursor, Read, Write};
@@ -522,6 +523,66 @@ fn split_fast_upload_checks_framing_and_header_without_reading_pcm() {
     check_split_upload_framing(true);
 }
 
+#[test]
+fn split_batch_reuses_snapshot_but_checks_each_slot_and_final_list() {
+    let empty = b"\xf0\x47\0\x05\x48\0\0\xf7";
+    let (_, mut raw) = sample_reply([0, 0], true);
+    raw[0] = 3;
+    raw[26..30].copy_from_slice(&1u32.to_le_bytes());
+    raw[136..138].fill(255);
+    let mut names = empty.to_vec();
+    let mut reply = split_fixture();
+    let mut second = raw.clone();
+    second[3] = 1;
+    for (slot, header) in [raw, second].iter().enumerate() {
+        if slot != 0 {
+            reply.extend(
+                &text_replies(&[&names, NO_SAMPLE, SAMPLE_STATUS, &names])
+                    [b"AKAI-INFO-1\n".len()..],
+            );
+        }
+        names.pop();
+        names[5] += 1;
+        names.extend(&header[3..15]);
+        names.push(0xf7);
+        let packet = [
+            &[0xf0, 0x47, 0, 0x0b, 0x48, slot as u8, 0][..],
+            &header
+                .iter()
+                .flat_map(|b| [b & 15, b >> 4])
+                .collect::<Vec<_>>(),
+            &[0xf7],
+        ]
+        .concat();
+        reply.extend(b"OK SCP1WRITE-1\n");
+        reply.extend(scp_reply(1u32.to_le_bytes(), 0, 0, 0, 0, 2));
+        reply.extend(&text_replies(&[&names, &packet])[b"AKAI-INFO-1\n".len()..]);
+        reply.extend(b"PCM_US 123\n");
+    }
+    for final_matches in [true, false] {
+        let mut bytes = reply.clone();
+        bytes.extend(
+            &text_replies(&[if final_matches { &names } else { empty }])[b"AKAI-INFO-1\n".len()..],
+        );
+        let mut port = Port::new(bytes);
+        let mut client = AkaiTextClient::connect(&mut port).unwrap();
+        let mut plan = client.prepare_split_mono_append().unwrap();
+        for (slot, name) in ["SINE", "1INE"].into_iter().enumerate() {
+            let written = client
+                .append_split_batch_fast(&mut plan, name, 44_100, &[0, 0], |_| Continue(()))
+                .unwrap();
+            assert_eq!(written.sample.slot as usize, slot);
+            assert!(written.readback_pcm.is_zero());
+        }
+        assert_eq!(client.verify_split_batch(&plan).is_ok(), final_matches);
+        let sent = String::from_utf8_lossy(&port.sent);
+        assert_eq!(sent.matches("SCP1WRITECAPS\n").count(), 1);
+        assert_eq!(sent.matches("SDAT 0000\n").count(), 3);
+        assert_eq!(sent.matches("SDAT 0001\n").count(), 2);
+        assert!(!sent.contains("BPSRT "));
+    }
+}
+
 fn check_split_upload_framing(fast: bool) {
     let (header, mut raw) = sample_reply([0, 0], true);
     let pcm: Vec<u8> = (0..65_538).map(|i| (i % 251) as u8).collect();
@@ -885,6 +946,559 @@ fn append_preflight_refuses_unsafe_slot_mapping_without_writing() {
             cdb != &[9, 0, 1, 1, 0, 0] && !data.starts_with(b"\xf0\x47\0\x0b\x48")
         }));
     }
+}
+
+const MODE_REQUEST: &[u8] = b"\xf0\x47\0\x33\x48\x5b\0\x01\0\0\x01\0\xf7";
+const PAGE_REQUEST: &[u8] = b"\xf0\x47\0\x33\x48\x0f\0\x02\0\0\x02\0\xf7";
+
+#[test]
+fn typed_panel_pages_distinguish_parent_modes_and_preserve_unknown_words() {
+    let cases = [
+        (
+            PanelMode::Single,
+            Some(0x0100),
+            Some(PanelPage::Single(SinglePage::Mix)),
+            Some("MIX"),
+            false,
+        ),
+        (
+            PanelMode::Multi,
+            Some(0x0002),
+            Some(PanelPage::Multi(MultiPage::Mix)),
+            Some("MIX"),
+            true,
+        ),
+        (
+            PanelMode::Multi,
+            Some(0x0102),
+            Some(PanelPage::Multi(MultiPage::Out)),
+            Some("OUT"),
+            false,
+        ),
+        (
+            PanelMode::SingleEdit,
+            Some(0x0401),
+            Some(PanelPage::SingleEdit(ProgramEditPage::Kgrp)),
+            Some("KGRP"),
+            false,
+        ),
+        (
+            PanelMode::MultiEdit,
+            Some(0x0403),
+            Some(PanelPage::MultiEdit(ProgramEditPage::Kgrp)),
+            Some("KGRP"),
+            false,
+        ),
+        (PanelMode::MultiEdit, Some(0x0703), None, None, false),
+        (PanelMode::Single, Some(0x0102), None, None, false),
+        (PanelMode::Multi, None, None, None, false),
+    ];
+    for (mode, page_word, page, name, base) in cases {
+        let state = PanelState { mode, page_word };
+        assert_eq!(state.page(), page);
+        assert_eq!(state.page_name(), name);
+        assert_eq!(state.page_word, page_word);
+        assert_eq!(state.is_mode_switch_base(), base);
+    }
+}
+
+#[test]
+fn panel_state_reads_plain_pages_on_both_transports_and_edit_pages_on_scp1() {
+    for (mode, page, name, base) in [
+        (0, Some(0), Some("SLCT"), true),
+        (0, Some(0x0600), Some("RNUM"), false),
+        (2, Some(2), Some("MIX"), true),
+        (2, Some(0x0502), Some("RNUM"), false),
+        (2, Some(0xa502), None, false),
+        (1, None, None, false),
+        (3, None, None, false),
+        (4, None, None, false),
+    ] {
+        let mut page_reply = *b"\xf0\x47\0\x34\x48\x0f\0\x02\0\0\x02\0\0\0\0\0\xf7";
+        let reply = mode_reply(mode);
+        let mut text = mode_text_reply(&reply);
+        let mut fixture = AppendFixture::new(0);
+        fixture.reply.drain(..16); // Metadata uses CAP1, not CP32.
+        fixture.metadata(&reply, MODE_REQUEST.len() as u16);
+        if let Some(word) = page {
+            for (i, nibble) in page_reply[12..16].iter_mut().enumerate() {
+                *nibble = ((word >> (4 * i)) & 15) as u8;
+            }
+            text.extend_from_slice(&mode_text_reply(&page_reply)[b"AKAI-INFO-1\n".len()..]);
+            fixture.metadata(&page_reply, PAGE_REQUEST.len() as u16);
+        }
+
+        let mut text_port = Port::new(text);
+        let text_state = AkaiTextClient::connect(&mut text_port)
+            .unwrap()
+            .panel_state()
+            .unwrap();
+        assert_eq!(
+            text_port.sent,
+            if page.is_some() {
+                &b"INFOCAPS\nMODE\nMODEPAGE\n"[..]
+            } else {
+                &b"INFOCAPS\nMODE\n"[..]
+            }
+        );
+        assert_eq!(
+            (
+                text_state.page_word,
+                text_state.page_name(),
+                text_state.is_mode_switch_base()
+            ),
+            (page, name, base)
+        );
+
+        let edit_page = match mode {
+            1 => Some((0x0401, "KGRP")),
+            3 => Some((0x0003, "MAIN")),
+            _ => None,
+        };
+        if let Some((word, _)) = edit_page {
+            fixture.metadata(
+                &xl_page_reply(mode, (word >> 8) as u8),
+                PAGE_REQUEST.len() as u16,
+            );
+        }
+        let mut scp1_port = Port::new(fixture.reply);
+        let scp1_state = Scp1Client::connect_metadata(&mut scp1_port, 6)
+            .unwrap()
+            .panel_state()
+            .unwrap();
+        if let Some((word, name)) = edit_page {
+            assert_eq!(scp1_state.mode, text_state.mode);
+            assert_eq!(scp1_state.page_word, Some(word));
+            assert_eq!(scp1_state.page_name(), Some(name));
+            assert_eq!(
+                scp1_state.page(),
+                Some(if mode == 1 {
+                    PanelPage::SingleEdit(ProgramEditPage::Kgrp)
+                } else {
+                    PanelPage::MultiEdit(ProgramEditPage::Main)
+                })
+            );
+            assert!(!scp1_state.is_mode_switch_base());
+        } else {
+            assert_eq!(scp1_state, text_state);
+        }
+        let payloads: Vec<_> = sent_commands(&scp1_port.sent[16..])
+            .into_iter()
+            .filter_map(|(_, _, bytes)| (!bytes.is_empty()).then_some(bytes))
+            .collect();
+        assert_eq!(
+            payloads,
+            if page.is_some() || edit_page.is_some() {
+                vec![MODE_REQUEST, PAGE_REQUEST]
+            } else {
+                vec![MODE_REQUEST]
+            }
+        );
+    }
+}
+
+fn mode_reply(raw: u8) -> [u8; 15] {
+    let mut reply = *b"\xf0\x47\0\x34\x48\x5b\0\x01\0\0\x01\0\0\0\xf7";
+    reply[12] = raw & 15;
+    reply[13] = raw >> 4;
+    reply
+}
+
+fn mode_text_reply(reply: &[u8]) -> Vec<u8> {
+    let mut text = String::from("AKAI-INFO-1\nOK ");
+    for byte in reply {
+        write!(text, "{byte:02x}").unwrap();
+    }
+    text.push('\n');
+    text.into_bytes()
+}
+
+#[test]
+fn panel_mode_is_read_only_over_text_and_scp1() {
+    for (raw, expected) in [
+        (0, PanelMode::Single),
+        (1, PanelMode::SingleEdit),
+        (2, PanelMode::Multi),
+        (3, PanelMode::MultiEdit),
+        (4, PanelMode::Sample),
+        (5, PanelMode::SampleEdit),
+        (6, PanelMode::Effects),
+        (7, PanelMode::EffectsEdit),
+        (8, PanelMode::Global),
+        (9, PanelMode::Save),
+        (10, PanelMode::Load),
+        (11, PanelMode::Other(11)),
+        (0xa5, PanelMode::Other(0xa5)),
+    ] {
+        let reply = mode_reply(raw);
+        let mut port = Port::new(mode_text_reply(&reply));
+        let mut client = AkaiTextClient::connect(&mut port).unwrap();
+        assert_eq!(client.panel_mode().unwrap(), expected);
+        assert_eq!(port.sent, b"INFOCAPS\nMODE\n");
+
+        let mut fixture = AppendFixture::new(0);
+        fixture.reply.drain(..16); // Metadata uses CAP1, not CP32.
+        fixture.metadata(&reply, MODE_REQUEST.len() as u16);
+        let mut port = Port::new(fixture.reply);
+        let mut client = Scp1Client::connect_metadata(&mut port, 6).unwrap();
+        assert_eq!(client.panel_mode().unwrap(), expected);
+        let commands = sent_commands(&port.sent[16..]); // Skip the CAP1 probe.
+        assert_eq!(commands.len(), 6);
+        assert_eq!(commands[2].2, MODE_REQUEST);
+        assert!(commands
+            .iter()
+            .enumerate()
+            .all(|(i, c)| i == 2 || c.2.is_empty()));
+        assert_eq!(commands[5].1, [9, 0, 0, 0, 0, 0]);
+    }
+}
+
+#[test]
+fn panel_mode_rejects_malformed_or_unsupported_responses() {
+    for (index, bad) in [
+        (3, 0x16),
+        (5, 90),
+        (7, 2),
+        (8, 1),
+        (10, 2),
+        (12, 16),
+        (14, 0),
+    ] {
+        let mut reply = mode_reply(0);
+        reply[index] = bad;
+        let mut port = Port::new(mode_text_reply(&reply));
+        let mut client = AkaiTextClient::connect(&mut port).unwrap();
+        assert_eq!(
+            client.panel_mode().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            client.panel_mode().unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        assert_eq!(port.sent, b"INFOCAPS\nMODE\n");
+    }
+    let mut port = Port::new(b"AKAI-INFO-1\nERR invalid-command\n".to_vec());
+    let mut client = AkaiTextClient::connect(&mut port).unwrap();
+    assert_eq!(
+        client.panel_mode().unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+}
+
+fn register_reply(index: u8, number: u8) -> [u8; 15] {
+    let mut reply = mode_reply(number);
+    reply[5] = index;
+    reply
+}
+
+fn metadata_fixture() -> AppendFixture {
+    let mut fixture = AppendFixture::new(0);
+    fixture.reply.drain(..16); // Keep CAP1 only.
+    fixture
+}
+
+fn scp1_sysex_requests(sent: &[u8]) -> Vec<Vec<u8>> {
+    sent_commands(&sent[16..]) // Skip CAP1.
+        .into_iter()
+        .filter_map(|(_, _, data)| (!data.is_empty()).then_some(data))
+        .collect()
+}
+
+const NUMBER_REQUEST: &[u8] = b"\xf0\x47\0\x33\x48\x37\0\x01\0\0\x01\0\xf7";
+const PLAYBACK_REQUEST: &[u8] = b"\xf0\x47\0\x33\x48\x4b\0\x01\0\0\x01\0\xf7";
+const ERROR_ACK: &[u8] = b"\xf0\x47\0\x16\x48\x01\xf7";
+
+#[test]
+fn scp1_hybrid_selects_single_number_and_verifies_it() {
+    let mut fixture = metadata_fixture();
+    fixture.metadata(&mode_reply(1), 13);
+    fixture.metadata(&register_reply(55, 0), 13);
+    fixture.metadata(ERROR_ACK, 15);
+    fixture.metadata(&register_reply(55, 127), 13);
+    fixture.metadata(&register_reply(55, 127), 13);
+    let mut port = Port::new([b"OK SCP1-1\n".as_slice(), &fixture.reply].concat());
+    let mut client = Scp1Client::connect_hybrid_metadata(&mut port, 6).unwrap();
+    assert_eq!(client.set_single_program_number(127).unwrap(), 127);
+    assert_eq!(client.single_program_number().unwrap(), 127);
+    assert!(port.sent.starts_with(b"SCP1BEGIN\n"));
+    assert_eq!(
+        scp1_sysex_requests(&port.sent[10..]),
+        [
+            MODE_REQUEST,
+            NUMBER_REQUEST,
+            &register_reply(55, 127),
+            NUMBER_REQUEST,
+            NUMBER_REQUEST
+        ]
+    );
+}
+
+#[test]
+fn scp1_program_selection_guards_inputs_mode_ack_and_readback() {
+    for scenario in [
+        "multi",
+        "noop",
+        "bad ACK",
+        "wrong readback",
+        "wrong register",
+    ] {
+        let mut fixture = metadata_fixture();
+        fixture.metadata(&mode_reply(if scenario == "multi" { 2 } else { 0 }), 13);
+        if scenario != "multi" {
+            fixture.metadata(
+                &register_reply(55, if scenario == "noop" { 1 } else { 0 }),
+                13,
+            );
+        }
+        if !matches!(scenario, "multi" | "noop") {
+            let bad_ack = mode_reply(0);
+            fixture.metadata(
+                if scenario == "bad ACK" {
+                    &bad_ack
+                } else {
+                    ERROR_ACK
+                },
+                15,
+            );
+            if scenario != "bad ACK" {
+                fixture.metadata(
+                    &register_reply(if scenario == "wrong register" { 91 } else { 55 }, 0),
+                    13,
+                );
+            }
+        }
+        let mut port = Port::new(fixture.reply);
+        let mut client = Scp1Client::connect_metadata(&mut port, 6).unwrap();
+        assert_eq!(
+            client.set_single_program_number(128).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        match scenario {
+            "multi" => assert_eq!(
+                client.set_single_program_number(1).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            ),
+            "noop" => assert_eq!(client.set_single_program_number(1).unwrap(), 1),
+            _ => {
+                assert_eq!(
+                    client.set_single_program_number(1).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(
+                    client.single_program_number().unwrap_err().kind(),
+                    io::ErrorKind::NotConnected
+                );
+            }
+        }
+        let mut expected = vec![MODE_REQUEST];
+        let write = register_reply(55, 1);
+        if scenario != "multi" {
+            expected.push(NUMBER_REQUEST);
+        }
+        if !matches!(scenario, "multi" | "noop") {
+            expected.push(&write);
+        }
+        if matches!(scenario, "wrong readback" | "wrong register") {
+            expected.push(NUMBER_REQUEST);
+        }
+        assert_eq!(scp1_sysex_requests(&port.sent), expected);
+    }
+}
+
+fn xl_page_reply(mode: u8, page: u8) -> [u8; 17] {
+    let mut reply = *b"\xf0\x47\0\x34\x48\x0f\0\x02\0\0\x02\0\0\0\0\0\xf7";
+    reply[12] = mode;
+    reply[14] = page;
+    reply
+}
+
+#[test]
+fn scp1_edit_page_rejects_mode_mismatch_and_preserves_unknown_page() {
+    for page_mode in [1, 3] {
+        let mut fixture = metadata_fixture();
+        fixture.metadata(&mode_reply(1), 13);
+        fixture.metadata(&xl_page_reply(page_mode, 7), 13);
+        let mut port = Port::new(fixture.reply);
+        let mut client = Scp1Client::connect_metadata(&mut port, 6).unwrap();
+        if page_mode == 1 {
+            let state = client.panel_state().unwrap();
+            assert_eq!(state.page_word, Some(0x0701));
+            assert_eq!(state.page_name(), None);
+            assert!(!state.is_mode_switch_base());
+        } else {
+            assert_eq!(
+                client.panel_state().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        assert_eq!(
+            scp1_sysex_requests(&port.sent),
+            [MODE_REQUEST, PAGE_REQUEST]
+        );
+    }
+}
+
+fn panel_key_controls(fixture: &mut AppendFixture) {
+    fixture.control(&[], 0); // Enter normal MIDI mode.
+    fixture.control(&[0; 3], 0); // Queue must be empty.
+    fixture.control(&[], 8); // Press.
+    fixture.control(&[], 8); // Release (no SysEx ACK for either edge).
+    fixture.control(&[], 0); // Leave MIDI mode.
+}
+
+#[test]
+fn scp1_page_keys_do_not_continue_if_playback_changes_after_exit() {
+    let mut fixture = metadata_fixture();
+    fixture.metadata(&mode_reply(2), 13);
+    fixture.metadata(&xl_page_reply(2, 5), 13); // Multi / RNUM.
+    fixture.metadata(&register_reply(75, 1), 13);
+    panel_key_controls(&mut fixture);
+    fixture.metadata(&mode_reply(2), 13);
+    fixture.metadata(&xl_page_reply(2, 4), 13); // EXIT returned to PRIO.
+    fixture.metadata(&register_reply(75, 0), 13); // Unexpected playback change.
+    let mut port = Port::new(fixture.reply);
+    let mut client = Scp1Client::connect_metadata(&mut port, 6).unwrap();
+    let err = client
+        .select_panel_page(PanelPage::Multi(MultiPage::Out))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("F7") && err.to_string().contains("playback readback mismatch")
+    );
+    assert_eq!(
+        client.panel_state().unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+    assert_eq!(
+        scp1_sysex_requests(&port.sent),
+        [
+            MODE_REQUEST,
+            PAGE_REQUEST,
+            PLAYBACK_REQUEST,
+            b"\xf0\x47\0\x20\x48\x19\0\xf7",
+            b"\xf0\x47\0\x20\x48\x19\x01\xf7",
+            MODE_REQUEST,
+            PAGE_REQUEST,
+            PLAYBACK_REQUEST,
+        ]
+    );
+}
+
+#[test]
+fn scp1_mode_key_uses_press_and_release_even_when_display_already_matches() {
+    for (source, source_page, target, mode, key) in [
+        (0, 0, 2, PanelMode::Multi, 4),
+        (2, 0, 0, PanelMode::Single, 0),
+        (0, 0, 0, PanelMode::Single, 0),
+        (2, 1, 2, PanelMode::Multi, 4),
+    ] {
+        let mut fixture = metadata_fixture();
+        fixture.metadata(&mode_reply(source), 13);
+        fixture.metadata(&xl_page_reply(source, source_page), 13);
+        panel_key_controls(&mut fixture);
+        fixture.metadata(&mode_reply(target), 13);
+        fixture.metadata(&xl_page_reply(target, 0), 13);
+        fixture.metadata(&register_reply(75, target / 2), 13);
+        let mut port = Port::new(fixture.reply);
+        let mut client = Scp1Client::connect_metadata(&mut port, 6).unwrap();
+        assert_eq!(client.set_panel_mode(mode).unwrap(), mode);
+        let key_frame = |edge| [0xf0, 0x47, 0, 0x20, 0x48, key, edge, 0xf7];
+        assert_eq!(
+            scp1_sysex_requests(&port.sent),
+            [
+                MODE_REQUEST,
+                PAGE_REQUEST,
+                &key_frame(0),
+                &key_frame(1),
+                MODE_REQUEST,
+                PAGE_REQUEST,
+                PLAYBACK_REQUEST,
+            ]
+        );
+    }
+}
+
+#[test]
+fn scp1_mode_key_rejects_unsupported_target_or_unknown_page_without_sending_key() {
+    let mut fixture = metadata_fixture();
+    fixture.metadata(&mode_reply(0), 13);
+    fixture.metadata(&xl_page_reply(0, 7), 13);
+    let mut port = Port::new(fixture.reply);
+    let mut client = Scp1Client::connect_metadata(&mut port, 6).unwrap();
+    assert_eq!(
+        client
+            .set_panel_mode(PanelMode::MultiEdit)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        client.set_panel_mode(PanelMode::Multi).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        scp1_sysex_requests(&port.sent),
+        [MODE_REQUEST, PAGE_REQUEST]
+    );
+}
+
+#[test]
+fn scp1_mode_key_stops_on_unconfirmed_release() {
+    let mut fixture = metadata_fixture();
+    fixture.metadata(&mode_reply(2), 13);
+    fixture.metadata(&xl_page_reply(2, 0), 13);
+    fixture.control(&[], 0);
+    fixture.control(&[0; 3], 0);
+    fixture.control(&[], 8); // Press succeeds; release reply is missing.
+    let mut port = Port::new(fixture.reply);
+    let mut client = Scp1Client::connect_metadata(&mut port, 6).unwrap();
+    let err = client.set_panel_mode(PanelMode::Single).unwrap_err();
+    assert!(err.to_string().contains("release is unconfirmed"));
+    assert_eq!(
+        client.panel_state().unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+    assert_eq!(
+        scp1_sysex_requests(&port.sent),
+        [
+            MODE_REQUEST,
+            PAGE_REQUEST,
+            b"\xf0\x47\0\x20\x48\0\0\xf7",
+            b"\xf0\x47\0\x20\x48\0\x01\xf7",
+        ]
+    );
+}
+
+#[test]
+fn scp1_mode_key_does_not_fall_back_or_retry_after_playback_mismatch() {
+    let mut fixture = metadata_fixture();
+    fixture.metadata(&mode_reply(0), 13);
+    fixture.metadata(&xl_page_reply(0, 0), 13);
+    panel_key_controls(&mut fixture);
+    fixture.metadata(&mode_reply(2), 13);
+    fixture.metadata(&xl_page_reply(2, 0), 13);
+    fixture.metadata(&register_reply(75, 0), 13);
+    let mut port = Port::new(fixture.reply);
+    let mut client = Scp1Client::connect_metadata(&mut port, 6).unwrap();
+    let err = client.set_panel_mode(PanelMode::Multi).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("playback readback mismatch"));
+    assert_eq!(
+        client.set_panel_mode(PanelMode::Multi).unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+    assert_eq!(
+        scp1_sysex_requests(&port.sent),
+        [
+            MODE_REQUEST,
+            PAGE_REQUEST,
+            b"\xf0\x47\0\x20\x48\x04\0\xf7",
+            b"\xf0\x47\0\x20\x48\x04\x01\xf7",
+            MODE_REQUEST,
+            PAGE_REQUEST,
+            PLAYBACK_REQUEST,
+        ]
+    );
 }
 
 mod sample_messages {

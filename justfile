@@ -13,6 +13,43 @@ pico_sdk_dir := "ext/pico-sdk"
 default:
     @just --justfile "{{justfile()}}" --list
 
+# Set the AKAI firmware release version and its FWVER documentation example.
+set-firmware-version version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd {{quote(root_dir)}}
+    python3 - "$1" <<'PY'
+    from pathlib import Path
+    import re
+    import sys
+
+    version = sys.argv[1].encode()
+    release = rb"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
+    if not re.fullmatch(release, version):
+        sys.exit("Expected MAJOR.MINOR.PATCH (for example, 0.3.1).")
+
+    targets = (
+        (Path("patches/bluescsi-akai.patch"),
+         rb'^\+constexpr char akaiFirmwareVersion\[\] = "(' + release + rb')";'),
+        (Path("docs/cdc-protocol.md"),
+         rb'^OK \{"firmware_version":"[^"\r\n]+","akai_firmware_version":"(' + release + rb')"'),
+    )
+    updates = []
+    for path, pattern in targets:
+        content = path.read_bytes()
+        matches = list(re.finditer(pattern, content, re.MULTILINE))
+        if len(matches) != 1:
+            sys.exit(f"Expected exactly one firmware version in {path}; no files changed.")
+        start, end = matches[0].span(1)
+        if content[start:end] != version:
+            updates.append((path, content[:start] + version + content[end:]))
+
+    for path, content in updates:
+        path.write_bytes(content)
+        print(f"Updated {path}")
+    print(f"AKAI firmware version: {version.decode()}")
+    PY
+
 # Clone upstream on first use, then apply the AKAI patch to the pinned commit.
 setup-bluescsi rev=upstream_rev:
     #!/usr/bin/env bash
@@ -167,7 +204,7 @@ build-pico rev=upstream_rev *cmake_args: (setup-bluescsi rev)
     test -s "$out/BlueSCSI_Pico.uf2"
     printf '%s\n' "$out/BlueSCSI_Pico.uf2"
 
-# Build the supported 0.2.x release configuration for AKAI CDC and SCP1.
+# Build the release configuration for AKAI CDC and SCP1.
 build-pico-release rev=upstream_rev *cmake_args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -236,6 +273,9 @@ test-akai rev=upstream_rev: (setup-bluescsi rev)
     "${CXX:-c++}" -std=c++17 -I"$PWD/{{source_dir}}/src" \
         tests/test_akai_global.cpp -o build/test_akai_global
     ./build/test_akai_global
+    "${CXX:-c++}" -std=c++17 -I"$PWD/{{source_dir}}/src" \
+        tests/test_akai_panel.cpp -o build/test_akai_panel
+    ./build/test_akai_panel
     "${CXX:-c++}" -std=c++17 -I"$PWD/{{source_dir}}/src" \
         tests/test_akai_hardware.cpp -o build/test_akai_hardware
     ./build/test_akai_hardware

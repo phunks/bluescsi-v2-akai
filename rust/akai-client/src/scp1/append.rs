@@ -2,7 +2,9 @@ use super::{
     cdb, invalid, reply_header, request_header, septets, SampleInfo, SampleListEntry, SampleMemory,
     Scp1Client, ENTER_BULK, LEAVE_BULK,
 };
+use crate::panel::{self, PlaybackMode};
 use crate::sample::{self, slot_septets, GroupedSampleEntry, ALPHABET, NO_HEADER};
+use crate::{PanelMode, PanelPage, PanelState};
 use std::io::{self, Read, Write};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -195,6 +197,202 @@ impl<P: Read + Write + ?Sized> Scp1Client<'_, P> {
             .and_then(|reply| sample::memory(&reply));
         self.failed = result.is_err();
         result
+    }
+
+    /// Read the current front-panel mode over SCP1 without changing it.
+    pub fn panel_mode(&mut self) -> io::Result<PanelMode> {
+        self.ensure_connected()?;
+        let result = self
+            .metadata(panel::REQUEST_OPCODE, &panel::REGISTER)
+            .and_then(|reply| panel::parse(&reply));
+        self.failed = result.is_err();
+        result
+    }
+
+    /// Read the panel mode and the page word for Single/Multi, including Edit.
+    pub fn panel_state(&mut self) -> io::Result<crate::PanelState> {
+        let mode = self.panel_mode()?;
+        let page_word = if panel::has_scp1_page(mode) {
+            let result = self
+                .metadata(panel::REQUEST_OPCODE, &panel::PAGE_REGISTER)
+                .and_then(|reply| panel::parse_page(mode, &reply));
+            self.failed = result.is_err();
+            Some(result?)
+        } else {
+            None
+        };
+        Ok(crate::PanelState { mode, page_word })
+    }
+
+    /// Read the raw XL diagnostic `dword[51]`; not a switch safety check.
+    pub fn panel_flags(&mut self) -> io::Result<Option<u32>> {
+        self.ensure_connected()?;
+        let result = self
+            .metadata(panel::REQUEST_OPCODE, &panel::FLAGS_REGISTER)
+            .and_then(|reply| panel::parse_flags(&reply));
+        self.failed = result.is_err();
+        result
+    }
+
+    /// Press and release the front-panel Single or Multi key via XL OS 1.52 SysEx.
+    /// Use only on a confirmed, idle OS 1.52 XL sampler, without concurrent panel input.
+    /// The source must be a known plain Single or Multi page. A key is sent even if the
+    /// display matches: the internal playback request is not exposed by readback.
+    /// Verifies the destination base page and playback mode. There is no SysEx ACK.
+    /// If sending fails, the key may not have been released. Check the sampler and
+    /// reconnect before retrying; do not assume the state is unchanged.
+    ///
+    /// ```no_run
+    /// use bluescsi_akai_client::{PanelMode, Scp1Client};
+    /// use std::io::{self, Read, Write};
+    ///
+    /// fn switch_to_multi(port: &mut (impl Read + Write)) -> io::Result<()> {
+    ///     let mut sampler = Scp1Client::connect_hybrid_metadata(port, 6)?;
+    ///     sampler.set_panel_mode(PanelMode::Multi)?;
+    ///     Ok(())
+    /// }
+    /// ```
+    pub fn set_panel_mode(&mut self, mode: PanelMode) -> io::Result<PanelMode> {
+        let (key, playback) = match mode {
+            PanelMode::Single => (0, PlaybackMode::Single),
+            PanelMode::Multi => (4, PlaybackMode::Multi),
+            _ => return Err(input_error("panel key requires Single or Multi")),
+        };
+        let source = self.panel_state()?;
+        if !panel::has_page(source.mode) || source.page().is_none() {
+            return Err(input_error(
+                "mode switch requires a known Single or Multi page",
+            ));
+        }
+        let result = (|| {
+            self.tap_xl_panel_key(key)?;
+            let state = self.panel_state()?;
+            if state.mode != mode || !state.is_mode_switch_base() {
+                return Err(invalid(format!(
+                    "panel key {mode:?}: unexpected readback {state:?}"
+                )));
+            }
+            if self.playback_mode()? != playback {
+                return Err(invalid(format!(
+                    "panel key {mode:?}: playback readback mismatch"
+                )));
+            }
+            Ok(mode)
+        })();
+        self.failed = result.is_err();
+        result
+    }
+
+    /// Navigate within plain Single or Multi on an idle XL confirmed to run OS 1.52.
+    /// Uses only page-navigation Fn keys, verifies every landing, and does not
+    /// change modes or fall back to register writes. Do not operate the panel concurrently.
+    pub fn select_panel_page(&mut self, target: PanelPage) -> io::Result<PanelState> {
+        let (mode, playback) = match target.plain_mode() {
+            Some(PanelMode::Single) => (PanelMode::Single, PlaybackMode::Single),
+            Some(PanelMode::Multi) => (PanelMode::Multi, PlaybackMode::Multi),
+            _ => return Err(input_error("page selection requires Single or Multi")),
+        };
+        let mut state = self.panel_state()?;
+        let mut page = state
+            .page()
+            .filter(|page| page.plain_mode() == Some(mode))
+            .ok_or_else(|| {
+                input_error("select the matching Single or Multi mode on a known page first")
+            })?;
+        if page == target {
+            return Ok(state);
+        }
+        if self.playback_mode()? != playback {
+            return Err(input_error(
+                "playback does not match the panel; select its mode tab first",
+            ));
+        }
+        let result = (|| {
+            for _ in 0..2 {
+                let (index, landing) = page.navigation_step(target);
+                let operation = format!("F{} from {page:?}", index + 1);
+                // ROM F000:AFA0 maps matrix key 1 + 4*n to Fn event 0x40 + n.
+                self.tap_xl_panel_key(1 + 4 * index)
+                    .map_err(|err| io::Error::new(err.kind(), format!("{operation}: {err}")))?;
+                state = self.panel_state()?;
+                let actual = state.page().filter(|actual| {
+                    actual.plain_mode() == Some(mode)
+                        && landing.map_or(!actual.is_rnum(), |expected| *actual == expected)
+                });
+                page = actual.ok_or_else(|| {
+                    invalid(format!("{operation}: unexpected page readback {state:?}"))
+                })?;
+                if self.playback_mode()? != playback {
+                    return Err(invalid(format!("{operation}: playback readback mismatch")));
+                }
+                if page == target {
+                    return Ok(state);
+                }
+            }
+            Err(invalid(
+                "panel navigation did not reach the target in two steps",
+            ))
+        })();
+        self.failed = result.is_err();
+        result
+    }
+
+    fn tap_xl_panel_key(&mut self, key: u8) -> io::Result<()> {
+        self.enter_mode(ENTER_MIDI)?;
+        let mut frame = [0xf0, 0x47, 0, 0x20, 0x48, key, 0, 0xf7];
+        self.send_sysex(&frame)
+            .map_err(|err| panel_key_error("press", err))?;
+        // Leave time for the panel loop to observe each edge separately.
+        thread::sleep(Duration::from_millis(200));
+        frame[6] = 1;
+        self.send_sysex(&frame)
+            .map_err(|err| panel_key_error("release", err))?;
+        thread::sleep(Duration::from_millis(200));
+        self.control(LEAVE_BULK, &[], &mut [])
+    }
+
+    /// Read XL Misc byte 75, independently of the visible panel mode.
+    fn playback_mode(&mut self) -> io::Result<PlaybackMode> {
+        self.ensure_connected()?;
+        let result = self
+            .read_panel_register(&panel::PLAYBACK_REGISTER)
+            .and_then(PlaybackMode::parse);
+        self.failed = result.is_err();
+        result
+    }
+
+    /// Read the retained Single MIDI Program number (0–127), not a PLIST index.
+    pub fn single_program_number(&mut self) -> io::Result<u8> {
+        self.ensure_connected()?;
+        let result = self
+            .read_panel_register(&panel::SINGLE_NUMBER)
+            .and_then(|number| {
+                if number > 127 {
+                    return Err(invalid("invalid Single MIDI Program number"));
+                }
+                Ok(number)
+            });
+        self.failed = result.is_err();
+        result
+    }
+
+    /// Select a zero-based MIDI Program number in Single or Single + Edit and verify readback.
+    /// The panel shows 1–128. All resident Programs sharing the number become active;
+    /// this does not change any header or assign a Multi Part. An empty number is allowed.
+    /// After a transfer or verification error, reconnect and read the selection before retrying.
+    pub fn set_single_program_number(&mut self, number: u8) -> io::Result<u8> {
+        if number > 127 {
+            return Err(input_error("Single MIDI Program number must be 0–127"));
+        }
+        if !matches!(
+            self.panel_mode()?,
+            PanelMode::Single | PanelMode::SingleEdit
+        ) {
+            return Err(input_error("Single or Single + Edit panel mode required"));
+        }
+        let result = self.write_single_number(number);
+        self.failed = result.is_err();
+        result.map(|_| number)
     }
 
     /// Check the append slot and available RAM without modifying the sampler.
@@ -684,6 +882,37 @@ impl<P: Read + Write + ?Sized> Scp1Client<'_, P> {
         Ok(response)
     }
 
+    fn read_panel_register(&mut self, register: &[u8; 7]) -> io::Result<u8> {
+        let reply = self.metadata(panel::REQUEST_OPCODE, register)?;
+        panel::register_value(&reply, register)
+    }
+
+    fn write_single_number(&mut self, number: u8) -> io::Result<()> {
+        let register = &panel::SINGLE_NUMBER;
+        let before = self.read_panel_register(register)?;
+        if before > 127 {
+            return Err(invalid("invalid Single MIDI Program number"));
+        }
+        if before == number {
+            return Ok(());
+        }
+        let mut body = [0; 9];
+        body[..7].copy_from_slice(register);
+        body[7] = number & 15;
+        body[8] = number >> 4;
+        // Program selection is separate from mode/page navigation (SysEx 0x20).
+        let ack = self.metadata(panel::MISCDATA_OPCODE, &body)?;
+        let ack = sample::payload(&ack, 0x16)?;
+        // The sampler can apply a register write despite a nonzero ACK; readback decides.
+        if ack.len() != 1 {
+            return Err(invalid("AKAI panel register write was not acknowledged"));
+        }
+        if self.read_panel_register(register)? != number {
+            return Err(invalid("AKAI panel register readback mismatch"));
+        }
+        Ok(())
+    }
+
     fn names(&mut self) -> io::Result<Vec<[u8; 12]>> {
         let reply = self.metadata(4, &[])?;
         sample::names(&reply)
@@ -706,6 +935,13 @@ impl<P: Read + Write + ?Sized> Scp1Client<'_, P> {
 
 fn input_error(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn panel_key_error(edge: &str, err: io::Error) -> io::Error {
+    io::Error::new(
+        err.kind(),
+        format!("panel key {edge} failed; key release is unconfirmed: {err}"),
+    )
 }
 
 pub(crate) fn encode_name(name: &str) -> io::Result<[u8; 12]> {

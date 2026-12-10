@@ -1,12 +1,15 @@
 use std::io::{self, Read, Write};
 
+mod program;
 mod split;
 pub(crate) mod timed_pcm;
+pub use program::{ProgramId, ReadError};
 pub use split::{PreparedSplitAppend, SplitAppendResult};
 
 use crate::{
-    invalid,
+    invalid, panel,
     sample::{self, GroupedSampleEntry, SampleInfo, SampleListEntry, SampleMemory},
+    PanelMode,
 };
 
 // The sampler's SysEx limit is 4096 bytes. Allow the hex envelope too.
@@ -68,6 +71,36 @@ impl<'a, P: Read + Write + ?Sized> AkaiTextClient<'a, P> {
     /// Read available sample RAM and header blocks.
     pub fn sample_memory(&mut self) -> io::Result<SampleMemory> {
         self.metadata("STAT", sample::memory)
+    }
+
+    /// Read the current front-panel mode without changing it. Requires firmware with `MODE`.
+    pub fn panel_mode(&mut self) -> io::Result<PanelMode> {
+        self.metadata("MODE", panel::parse)
+    }
+
+    /// Read the current panel mode and the page word for plain Single/Multi.
+    /// These modes require firmware with `MODEPAGE` support.
+    pub fn panel_state(&mut self) -> io::Result<crate::PanelState> {
+        let mode = self.panel_mode()?;
+        let page_word = if panel::has_page(mode) {
+            Some(self.metadata("MODEPAGE", |reply| panel::parse_page(mode, reply))?)
+        } else {
+            None
+        };
+        Ok(crate::PanelState { mode, page_word })
+    }
+
+    /// Read the raw XL diagnostic `dword[51]`; not a switch safety check.
+    /// Returns `None` if the command or register is explicitly unavailable.
+    pub fn panel_flags(&mut self) -> io::Result<Option<u32>> {
+        match self.metadata("MODEFLAGS", panel::parse_flags) {
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                // The firmware explicitly rejected the command, so framing is intact.
+                self.failed = false;
+                Ok(None)
+            }
+            result => result,
+        }
     }
 
     fn metadata<T>(

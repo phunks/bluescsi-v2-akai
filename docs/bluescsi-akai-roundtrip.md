@@ -1,8 +1,44 @@
 # BlueSCSI AKAI hardware round-trip tests
 
-## Direct SCP1: verify an append with the Rust client
+## Hybrid: verify a split-control append
 
-Use the [SCP1 build and INI settings](firmware.md#build-and-install) and the
+Use the Hybrid build and INI settings in [the firmware guide](firmware.md). Back
+up the sampler, keep other clients disconnected, and use a unique test name
+and a disposable mono PCM16LE sample. This test appends to RAM and leaves the
+test sample there; it does not save to disk or clean up automatically.
+
+1. Open a fresh raw CDC port with finite timeouts and connect using
+   `AkaiTextClient::connect(&mut port)`. Do not send `SCP1BEGIN`.
+2. Call `prepare_split_append()` to check the firmware capabilities and
+   capture the sample inventory. Then call
+   `append_split_prepared(&plan, name, rate, pcm, |_| ControlFlow::Continue(()))`
+   (`ControlFlow` is from `std::ops`). Pass raw PCM bytes, not a WAV header.
+3. Success means the sample list, new header, and all PCM bytes passed
+   readback checks. Use the full-verification API for this test, not the
+   `_fast` variant. The port is back in text mode after a successful write;
+   on failure, close it and inspect RAM before trying again.
+
+The split-control section of the [protocol reference](cdc-protocol.md)
+describes the capability checks and timings. To run the equivalent kind of
+write/readback test with the Python CLI, set `PORT` to the USB serial device
+and choose a name that is not already in RAM:
+
+```sh
+python3 tools/bluescsi_akai_passthrough.py "$PORT" --hybrid \
+  upload 'SPLIT TEST' tests/sine_mono_22050.wav --roundtrip-timing --apply
+```
+
+Run from the repository root. `--apply` permits the RAM write. The CLI uses
+`SCP1WRITE` for the upload and `BPSRT` for timed PCM readback.
+
+## Historical direct SCP1 append measurement
+
+The procedure below describes the recorded direct upload, not the
+recommended workflow. `Scp1Client::append_sample()` is deprecated; use
+the Hybrid procedure above for new upload tests. Direct SCP1 metadata and
+PCM downloads are still supported.
+
+Use the SCP1 build and INI settings in [the firmware guide](firmware.md) and the
 [`bluescsi-akai-client` crate](https://github.com/phunks/bluescsi-v2-akai/tree/main/rust/akai-client). On a fresh raw
 CDC port, use `Scp1Client::connect(port, 6)` for SCP1-only firmware settings,
 or `Scp1Client::connect_hybrid(port, 6)` when AKAI text commands are enabled
@@ -32,8 +68,8 @@ measurement of the release UF2. Report those metrics separately if measured.
 
 ## AKAI text protocol: sampler feature tests
 
-The Python suites below check the older firmware-driven AKAI text path, not
-direct SCP1. Enable `InitiatorAkaiCdcText=true` (or `InitiatorAkaiSerial=true`
+The Python suites below exercise firmware-driven AKAI text features, not
+SCP1 or split-control upload. Enable `InitiatorAkaiCdcText=true` (or `InitiatorAkaiSerial=true`
 on builds before the rename). Select `--model` manually for the connected
 sampler. The CLIs read the OS version from `STAT`; `--os-version` is an
 optional override. If unavailable, the report records no OS version without
@@ -49,14 +85,15 @@ Use `tools/bluescsi_akai_hardware_suite.py` to run the same stages on a CD3000XL
 | --- | --- | --- |
 | S2000 | 1.02, 2.0 | All seven standard stages passed (`summary.complete: true`). |
 | CD3000XL | 1.52 | All seven standard stages passed (`summary.complete: true`). |
+| CD3000XL | 2.0 (reported as `2.00` by `STAT`) | All seven standard stages passed (`summary.complete: true`). The existing Program assignment on Part 1 was restored. |
 
-Both successful runs changed and restored the existing Program assignment on Part 1 via SCSI. These results do not establish support for assigning a Program to an empty Part: a separate CD3000XL run created the test Program but Part 2 remained empty after the SCSI Program Change.
+The verified runs above changed and restored the existing Program assignment on Part 1 via SCSI. These results do not establish support for assigning a Program to an empty Part: a separate CD3000XL run created the test Program but Part 2 remained empty after the SCSI Program Change.
 
 **Tried a different sampler, OS version, or BlueSCSI setup?** Please share your results in [GitHub Issues](https://github.com/phunks/bluescsi-v2-akai/issues/new). Include the sampler model, OS version shown on the front panel, BlueSCSI board model and firmware build, and the suite options you used. Passes, failures, and partial runs are all useful. Paste the JSONL `summary` and any relevant error lines if available; redact local paths and serial device names before posting.
 
 ### Run the suite
 
-Before running, back up RAM, close other clients, and select **Multi** mode on the sampler. Use a resident one-Keygroup Program as a read-only template and disposable Multi data. By default, Program assignment auto-selects a Part with a restorable assignment (unique MIDI Program number and unshared MIDI channel). If none exists, it assigns a fresh Program to an empty Part with an unshared MIDI channel and **leaves that assignment and Program in RAM**; it never overwrites an assignment it cannot restore. By default the pitch test uses Part 1. Pass `--multi-part` to restrict both tests to a specific Part. Enable the write capabilities in `bluescsi-akai.example.ini` for the stages below; output/FX flags are only needed for optional routing tests.
+Before running, back up RAM, close other clients, and select **Multi** mode on the sampler. Use a resident one-Keygroup Program as a read-only template and disposable Multi data. By default, Program assignment auto-selects a Part with a restorable assignment (unique MIDI Program number and unshared MIDI channel). If none exists, it assigns a fresh Program to an empty Part with an unshared MIDI channel and **leaves that assignment and Program in RAM**; it never overwrites an assignment it cannot restore. By default the pitch test uses Part 1. Pass `--multi-part` to restrict both tests to a specific Part. The stage capabilities are enabled by default in current AKAI text firmware; check for explicit `false` overrides and look under **Optional features** in the [protocol reference](cdc-protocol.md) if a capability is missing. Output/FX routing tests require explicit CLI opt-in.
 
 ```sh
 # Run from the repository root. Set PORT and use the OS displayed on the connected unit.
@@ -119,7 +156,7 @@ python3 "$TOOL" "$PORT" --model "$MODEL" \
 
 The suite opens USB CDC once and tests, in order: Trim, Loop, and PCM; **valid `XSET` edits and rejection of out-of-range loops**; assignment to empty Zones; Program and Keygroup settings; and the `E_FREQ` regression. `suite --phase sample` runs the two Sample stages, while `suite --phase settings` does not write to Samples. The full suite, the Sample phase, and `provision-suite` **check `XSETCAPS` before the first write** and require `InitiatorAkaiSampleEdit=true`. Numeric settings are restored individually; new Zone assignments are left in place. The report records a `suite-skip` reason for already assigned Zones or fields with no alternative valid value. The suite stops on failure and records `suite-pass` only if all stages pass.
 
-The expanded coverage has been tested with host-side mocks. The table below lists the individual tests confirmed on S3000XL OS 1.52 hardware. The full end-to-end workflow and S2000 suite have not been validated on hardware. No other projects, DAW, or third-party Python packages are required.
+The software checks also run against host-side mocks. The individual measurements below are from S3000XL OS 1.52; the seven-stage hardware suite runs recorded above cover S2000 and CD3000XL. These results do not cover every option or every firmware build. No other projects, DAW, or third-party Python packages are required.
 
 ### Test a named Program with multiple Keygroups
 
@@ -216,7 +253,7 @@ python3 "$TOOL" "$PORT" --model "$MODEL" \
   --wav "$WAV" --sample ROUNDTRIP --program 'RT MULTI' --keygroup 1 --multi-part 1 --apply
 ```
 
-`provision-suite` uses `PCM` (SDS) to verify the upload immediately after the Bulk transfer. At the start of the Sample stage it compares every byte from `BPCM`, `PCM`, and the original WAV. The included WAV has 3,003 frames and crosses the 2,048-frame `BPCM` boundary. Bulk upload requires `InitiatorAkaiBulkUpload=true`, Program creation requires `InitiatorAkaiWorkCreate=true`, and adding a Keygroup requires `InitiatorAkaiKeygroupAdd=true`. `--multi-part` adds setting changes and restoration for an existing disposable Part; it does not assign the new Program to that Part. Enable individual output and FX tests with `--multi-routing` and `--multi-fx`, respectively. Automatic provisioning has not been validated on hardware.
+`provision-suite` uses `PCM` (SDS) to verify the upload immediately after the Bulk transfer. At the start of the Sample stage it compares every byte from `BPCM`, `PCM`, and the original WAV. The included WAV has 3,003 frames and crosses the 2,048-frame `BPCM` boundary. Bulk upload requires `InitiatorAkaiBulkUpload=true`, Program creation requires `InitiatorAkaiWorkCreate=true`, and adding a Keygroup requires `InitiatorAkaiKeygroupAdd=true`. `--multi-part` adds setting changes and restoration for an existing disposable Part; it does not assign the new Program to that Part. Enable individual output and FX tests with `--multi-routing` and `--multi-fx`, respectively. The standard hardware suite above runs `provision-suite` as one of its stages.
 
 ## Compare Bulk reads with SDS
 

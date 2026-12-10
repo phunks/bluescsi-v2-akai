@@ -7,15 +7,17 @@
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 
+mod panel;
 mod sample;
 mod scp1;
 mod text;
+pub use panel::{MultiPage, PanelMode, PanelPage, PanelState, ProgramEditPage, SinglePage};
 pub use sample::{GroupedSampleEntry, SampleInfo, SampleListEntry, SampleMemory};
 pub use scp1::{
     AppendError, AppendProgress, AppendResult, PreparedAppend, Scp1Capabilities, Scp1Client,
 };
 pub use text::timed_pcm::{probe_timed_pcm, read_timed_pcm_window, TIMED_PCM_WINDOW_FRAMES};
-pub use text::{AkaiTextClient, PreparedSplitAppend, SplitAppendResult};
+pub use text::{AkaiTextClient, PreparedSplitAppend, ProgramId, ReadError, SplitAppendResult};
 
 const MAX_STREAM_FRAMES: u32 = 32_768;
 const MAX_SAMPLE_FRAMES: u32 = 0xff_ffff;

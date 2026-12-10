@@ -2,7 +2,7 @@
 
 USB CDC is the transport for both binary SCP1 and AKAI text commands. The
 text framing rules below do not apply to SCP1 binary messages. For the INI
-settings and build options, see [the firmware guide](firmware.md#build-and-install).
+settings and build options, see **Build and install** in [the firmware guide](firmware.md).
 
 ## AKAI text framing
 
@@ -53,22 +53,40 @@ readiness polling and teardown are still SCP1 requests.
 
 ### Split-control PCM upload (`SCP1WRITE`)
 
-Use this workflow for uploads. The Rust crate does not yet expose a high-level
-API for it.
-The Python CLI's `--hybrid upload …` defaults to split control and checks
-`SCP1WRITECAPS` and `BPSRWCAPS` before writing. With both INI flags and
-`InitiatorScsiBridgePIO=true`, compatible Pico firmware returns `SCP1WRITE-1`.
-The client checks the append slot, name and capacity over AKAI CDC before
-sending `SCP1WRITE <hex>`: slot (1 byte), frame count (3 bytes little-endian),
-rate (2 bytes little-endian) and the 12 encoded name bytes. Use exclusive
-control of the sampler; firmware does not repeat the host's append checks.
+Use this workflow for uploads. Start in AKAI text mode on a Hybrid port and
+do not send `SCP1BEGIN` first. In Rust, use
+[`AkaiTextClient`](https://github.com/phunks/bluescsi-v2-akai/tree/main/rust/akai-client) with `prepare_split_append()`
+then `append_split_prepared()` for full PCM readback verification. This path
+checks `SCP1WRITECAPS` and `BPSRTCAPS`. The Python CLI's `--hybrid upload …`
+defaults to split control and checks `SCP1WRITECAPS` and `BPSRWCAPS` before
+writing, or `SCP1WRITECAPS` and `BPSRTCAPS` with `--roundtrip-timing`.
 
-`OK SCP1WRITE-1` means the sampler acknowledged the header. Send only
-matching Bulk PCM DATA OUT commands to target 6, never raw control CDBs or text.
-The final `SPR1` reports failure if Bulk exit fails; on success it also marks
-the return to AKAI CDC on the same connection. Wait for it before `SDAT` or
+In Hybrid mode with `InitiatorScsiBridgePIO=true`, compatible Pico firmware
+answers `SCP1WRITECAPS` with `SCP1WRITE-1` when `InitiatorAkaiBulkUpload` is
+enabled and the initiator ID is 7. The readback capability also requires
+`InitiatorAkaiBulkRead`. Both flags default to `true` in AKAI text mode. The
+client checks the append slot, name and capacity over AKAI CDC before
+sending `SCP1WRITE <hex>`: slot (1 byte),
+frame count (3 bytes little-endian), rate (2 bytes little-endian) and the 12
+encoded name bytes. Use exclusive control of the sampler; firmware does not
+repeat the host's append checks.
+
+`OK SCP1WRITE-1` means the sampler acknowledged the header and the port has
+switched to SCP1. Send only matching Bulk PCM DATA OUT commands to target 6,
+never raw control CDBs or text.
+return to AKAI CDC on the same connection. Wait for it before `SDAT` or
+`BPSRT`/`BPSRW`; these readback commands start in text mode and return raw PCM.
+On failure, close the connection and inspect sampler RAM;
 binary PCM readback. On failure, close the connection and inspect sampler RAM;
 cleanup can reset the SCSI bus. Do not retry automatically.
+Rust's `append_split_prepared_fast()` still verifies transfer completion,
+the sample list and the new header, but skips PCM readback. It uses the same
+preparation and capability checks. For a batch of independent mono channels,
+start with `prepare_split_mono_append()`, reuse the plan with
+`append_split_batch_fast()`, and finish with `verify_split_batch()` to check
+the final inventory and pre-existing native stereo headers. Neither fast
+path detects corruption confined to stored PCM.
+
 
 The old direct upload path requires `--legacy-direct` and prints a deprecation
 warning. `--split-control` remains accepted as an explicit alias for the
@@ -94,11 +112,11 @@ that statistic after verification, outside the reported action times.
 Send `FWVER\n` while idle. It does not issue any SCSI command and works without a connected sampler, provided AKAI CDC mode is enabled. For example:
 
 ```text
-OK {"firmware_version":"2026.08.18-dev","akai_firmware_version":"0.2.0","akai_patch_id":"0123456789abcdef0123456789abcdef01234567","akai_api_version":1,"bulk_timing":false}
+OK {"firmware_version":"2026.08.18-dev","akai_firmware_version":"0.3.0","akai_patch_id":"0123456789abcdef0123456789abcdef01234567","akai_api_version":1,"bulk_timing":false}
 ```
 
 - `firmware_version` is the upstream `BLUE_FW_VERSION` (`FW_VER_NUM` and `FW_VER_SUFFIX` in `src/BlueSCSI_config.h`), not the sampler OS. This repository pins the upstream source revision in `justfile`.
-- `akai_firmware_version` is this custom firmware's release number, maintained as `akaiFirmwareVersion` in the `BlueSCSI_akai_serial.h` section of `patches/bluescsi-akai.patch`.
+- `akai_firmware_version` is this custom firmware's release number, maintained as `akaiFirmwareVersion` in the `BlueSCSI_akai_serial.h` section of `patches/bluescsi-akai.patch`. Run `just set-firmware-version 0.3.1` (with the desired version) to update the patch and the example above together. The recipe does not create a Git tag or publish a release.
 - `akai_patch_id` is the Git blob ID of `patches/bluescsi-akai.patch` at build time. The value above is illustrative. `just build-pico` and `just build-pico-bulk-timing` populate it, including for uncommitted patch changes. Direct CMake builds default to `unknown` unless an ID is provided. This identifies patch contents, not the complete binary or toolchain.
 - `akai_api_version` versions the `FWVER` response schema only; continue to use the individual CAPS queries for feature support. `bulk_timing` identifies a build with Bulk timing logs enabled.
 
@@ -171,6 +189,9 @@ Cancellation never deletes or rolls back a Sample. An interrupted upload can lea
 | --- | --- |
 | `LIST` | List RAM samples. |
 | `STAT` | Query sampler status (`INFOCAPS` returns `AKAI-INFO-1`). |
+| `MODE` | Read the current front-panel mode without switching it. |
+| `MODEPAGE` | Read the raw XL panel page word without switching the panel. |
+| `MODEFLAGS` | Read raw diagnostic `dword[51]` without changing the panel. |
 | `HWSTAT` | Report sampler RAM telemetry and board presence status. `HWCAPS` returns `AKAI-HARDWARE-1`. |
 | `GDAT` | Read the Global Misc block. `GDATCAPS` returns `AKAI-GLOBAL-READ-1`. |
 | `PLIST` | List RAM programs (`READCAPS` returns `AKAI-PROGRAM-1`). |
@@ -184,6 +205,32 @@ Cancellation never deletes or rolls back a Sample. An interrupted upload can lea
 List indices are zero-based. Metadata payloads are AKAI SysEx bytes represented as hex. For `PCM` and `BPCM`, `ii` is the Sample list index, `oooooooo` is the four-byte big-endian start frame, and `cccc` is the two-byte big-endian frame count. Check `LIST` and `SDAT` first and request only frames within the sample. For example, `PCM 00000000000001` requests one frame starting at frame 0 of Sample index 0.
 
 `PCM` returns signed 16-bit little-endian PCM bytes as hex. `BPCM` requires `InitiatorAkaiBulkRead=true` in `[SCSI]`. It returns the raw byte order from the sampler, so compare against SDS on the target sampler and OS before assuming the same byte order. Bulk read does not return partial data, retry, or fall back to SDS.
+
+`MODE` sends `RMISCDATA` (`0x33`) to read byte bank `1`, index `91` (`0x5b`), offset `0`, count `1`. A validated `MISCDATA` (`0x34`) response is returned as `OK <SysEx hex>`, with the value encoded low nibble first. Values `0`, `1`, `2`, `3` are Single, Single + Edit, Multi, Multi + Edit respectively. Higher values are not classified as Single or Multi. An unsupported or malformed reply is an error, not a mode. No mode-register write or additional INI flag is required. This mapping is for the XL-style panel; verify it against the panel when using another model or OS.
+
+`MODESET` is retired. Firmware built from the current patch recognizes the old command only to return `ERR unsupported-panel-write`, without accessing the sampler. Older flashed firmware may still implement the display-only write; do not call it. For mode changes and page navigation on a confirmed, idle XL OS 1.52 sampler, the [Rust client](https://github.com/phunks/bluescsi-v2-akai/tree/main/rust/akai-client) provides `Scp1Client::set_panel_mode()` and `select_panel_page()`. These send panel keys in plain Single/Multi rather than writing the display registers. `MODE`, `MODEPAGE`, and `MODEFLAGS` remain read-only.
+
+`MODEPAGE` uses `RMISCDATA` (`0x33`), bank `2`, index `15`, offset `0`, count `2` and returns `OK <MISCDATA SysEx hex>` with two little-endian bytes (low nibble first within each byte). Rust's `AkaiTextClient::panel_state()` reads `MODE` first and requests the page only in plain SINGLE (`0`) or MULTI (`2`). The page word's low byte must match the mode; its high byte selects the page below.
+
+| High byte | SINGLE (`0`) | MULTI (`2`) |
+| --- | --- | --- |
+| `0` | SLCT | MIX |
+| `1` | MIX | OUT |
+| `2` | MIDI | TUNE |
+| `3` | LOUD | RNGE |
+| `4` | DISK | PRIO |
+| `5` | DEL | RNUM |
+| `6` | RNUM | Unmapped |
+
+`Scp1Client::panel_state()` also reads the page word in Single Edit (`1`)
+and Multi Edit (`3`). In both Edit modes, high bytes `0`, `4`, `5`, and `6`
+map to MAIN, KGRP, SPAN, and FILT. An unrecognized page has no decoded name;
+the raw word is still available. The Rust navigation API does not navigate
+Edit pages.
+
+`dword[51]` was `0x00800000` on RNUM in both modes, but is not needed to distinguish the observed pages. MULTI `INIT` is an action, not an observed page, and was not pressed.
+
+`MODEFLAGS` uses `RMISCDATA` bank `3`, index `51`, offset `0`, count `4`. It returns `OK <SysEx hex>` with the sampler's response; a valid `MISCDATA` payload contains four little-endian bytes. Both Rust clients expose this via `panel_flags()` for diagnostics, not as a safety check for mode switches. The client returns `None` when the sampler explicitly rejects the register or when older text firmware reports `ERR invalid-command`; malformed replies are errors.
 
 `GDAT` sends `RMDATA` (`0x10`), returning a valid `MDATA` (`0x11`) frame with 48 decoded bytes, encoded low-nibble first on the wire. It reads the whole-block settings rather than the separate byte registers, which can contain stale Global values. No additional INI flag is needed for reading. The field mapping comes from S2000 measurements; compare against the panel on other models.
 

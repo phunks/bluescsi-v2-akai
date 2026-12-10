@@ -2,13 +2,15 @@
 
 **Firmware documentation:** Start with the [quick start and firmware overview](docs/firmware.md) or the [USB CDC protocol reference](docs/cdc-protocol.md). Run `just docs` to generate the HTML manual and source reference at `build/docs/html/index.html`.
 
-**For client developers:** See the Rust [`bluescsi-akai-client` crate](rust/akai-client/README.md). Use `Scp1Client` for PCM and sample metadata over [SCP1 passthrough](#scp1-passthrough-quick-start), or `AkaiTextClient` for sample metadata on a port in AKAI text mode.
+**GitHub Pages:** [Firmware manual (C++)](https://phunks.github.io/bluescsi-v2-akai/) · [Rust client API](https://phunks.github.io/bluescsi-v2-akai/rust/bluescsi_akai_client/)
+
+**For client developers:** See the Rust [`bluescsi-akai-client` crate](rust/akai-client/README.md). Use `Scp1Client` for PCM downloads over SCP1, and `AkaiTextClient` for AKAI text operations and split-control PCM uploads. Both clients support sample metadata.
 
 This experimental firmware patch uses a BlueSCSI v2 (2023.9a or later) as a SCSI initiator to control AKAI samplers from a computer over USB CDC serial. You do not need a VST plug-in, Rust, or the host CLI to build the firmware. See `LICENSE` for the upstream license.
 
 ## Verified SCP1 round trip
 
-In one RP2040 hardware run, `Scp1Client::append_sample()` wrote **64 KiB of PCM** to a new slot and verified the header and every PCM byte on readback in **517.382 ms**. That time includes the append's preflight, Bulk setup and exit, and verified readback, but not the initial connection. It is not a one-way transfer rate or a benchmark of the release UF2. See the [hardware round-trip guide](docs/bluescsi-akai-roundtrip.md#direct-scp1-verify-an-append-with-the-rust-client) for the build and measurement details.
+In one RP2040 hardware run, the now-deprecated `Scp1Client::append_sample()` wrote **64 KiB of PCM** to a new slot and verified the header and every PCM byte on readback in **517.382 ms**. That time includes the append's preflight, Bulk setup and exit, and verified readback, but not the initial connection. It is not a measurement of split-control upload, a one-way transfer rate, or a benchmark of the release UF2. See the [hardware round-trip guide](docs/bluescsi-akai-roundtrip.md#direct-scp1-verify-an-append-with-the-rust-client) for the build and measurement details.
 
 ## SCP1 passthrough quick start
 
@@ -16,12 +18,7 @@ In one RP2040 hardware run, `Scp1Client::append_sample()` wrote **64 KiB of PCM*
 
 Use a UF2 built with `just build-pico-release` from this revision. It includes SCP1 streaming reads for the Rust client without extra build flags. Merge [`bluescsi-akai.example.ini`](bluescsi-akai.example.ini) into `bluescsi.ini` on the SD card for **Hybrid** (AKAI text and SCP1), then reboot. Use [`bluescsi-passthrough.example.ini`](bluescsi-passthrough.example.ini) instead if your client expects **SCP1 only**. Use a dedicated SCSI bus with no other initiators: a failed transfer can reset the bus.
 
-| INI mode | Connection |
-| --- | --- |
-| `InitiatorScsiBridge=true`, `InitiatorScsiBridgePIO=true`, `InitiatorAkaiCdcText=false` | **SCP1 only:** use `Scp1Client::connect(port, 6)`. The USB serial port remains active. |
-| Same bridge settings, with `InitiatorAkaiCdcText=true` | **Hybrid:** use `Scp1Client::connect_hybrid(port, 6)`. It sends `SCP1BEGIN` before the binary probe on the same port. |
-
-Run `list_samples()` first to check the sampler without writing. For PCM, use `download_pcm()` and `append_sample()` on `Scp1Client`. These use SCP1, not the legacy `SCP1WRITE`/`BPSRT` route. Older UF2s use `InitiatorAkaiSerial` as the text-mode key; see the [firmware guide](docs/firmware.md#usb-serial-is-the-connection-scp1-is-a-protocol).
+Run `list_samples()` first to check the sampler without writing. For PCM downloads, use `Scp1Client::download_pcm()`. For PCM uploads, start in Hybrid text mode and use `AkaiTextClient::prepare_split_append()` followed by `append_split_prepared()`, without sending `SCP1BEGIN`. See the [firmware guide](docs/firmware.md#choose-a-path-by-operation) for the mode settings and which client to use for each operation.
 
 For a read-only check of the bridge in **SCP1-only** mode without the Rust client, replace the example port with your BlueSCSI CDC port:
 

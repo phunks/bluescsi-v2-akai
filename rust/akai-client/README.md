@@ -94,6 +94,102 @@ Both `AkaiTextClient` and `Scp1Client` expose the same sample types and operatio
   returned the exact no-header response, not that the operation failed.
 - `sample_memory()` returns available sample RAM bytes and header blocks.
 
+## Front-panel mode and Single Program
+
+`AkaiTextClient::panel_mode()` (requires CDC `MODE` support) and
+`Scp1Client::panel_mode()` read the current panel state without changing it.
+They return `PanelMode` with the XL mode mapping:
+
+| Register | Mode | Switchable via SCP1 display-only API |
+| --- | --- | --- |
+| 0–3 | `Single`, `SingleEdit`, `Multi`, `MultiEdit` | Yes |
+| 4–5 | `Sample`, `SampleEdit` | No |
+| 6–7 | `Effects`, `EffectsEdit` | No |
+| 8–10 | `Global`, `Save`, `Load` | No |
+
+`Other(raw)` preserves unrecognized values. Read errors are returned as errors.
+Effects modes were not checked on the test unit because it has no EB16 board.
+Both clients also expose `panel_state()`. Text mode reads `word[15]` in plain
+Single or Multi using firmware `MODEPAGE`; SCP1 uses `RMISCDATA` and also reads
+the page word in Single Edit and Multi Edit. `PanelState` preserves the raw
+`page_word`; known Edit pages include MAIN, KGRP, SPAN and FILT. Unmapped pages
+keep their raw values, and Edit pages never count as a mode-switch base.
+Use `state.page()` for a typed page such as `Some(PanelPage::Multi(MultiPage::Out))`
+and `state.page_name()` for its label. `page()` returns `None` for unknown or
+unread pages and does not perform any I/O. This is a readback API, not a page
+switch or a check of playback routing.
+Malformed or mode-inconsistent replies return an error.
+See the [page mapping](../../docs/cdc-protocol.md#read-only-commands).
+`is_mode_switch_base()` identifies the landing page, not whether the sampler is idle.
+
+Use `Scp1Client::connect_hybrid_metadata` on a fresh Hybrid port if you
+want SCP1 metadata without probing for PCM streaming support.
+
+`Scp1Client::set_panel_mode(mode)` sends a Single or Multi key press and release
+via SysEx `0x20`, then verifies the base page and playback mode. Use it only on
+an XL confirmed to run OS 1.52; the client does not detect the OS version.
+It accepts a known plain Single or Multi source page, with no requirement to
+press a physical key first. It sends the key even when the display already
+matches, because display readback does not expose the internal playback request.
+The key command has no SysEx ACK. After an error, check the sampler and
+reconnect before retrying: the mode may have changed or release may be unconfirmed.
+The mode key does not write Single Program or Multi Part assignments.
+There is no display-only mode setter. `AkaiTextClient` only reads panel state.
+Keep the sampler idle and do not operate the panel concurrently.
+
+`Scp1Client::select_panel_page(PanelPage)` uses the same key transport for
+navigation within plain Single/Multi. It checks the current page, verifies
+each Fn landing and playback, and never writes the page word. RNUM EXIT uses
+the actual return page, not an assumed base page. Edit and other modes are not
+supported by this navigation API.
+
+The old display-only setters were removed. Do not replace them with `MODESET`
+or raw writes to Misc bytes 75/91 or word 15: those writes are not equivalent
+to a panel key. This does not retire the separate Single Program-number API.
+
+```rust
+use bluescsi_akai_client::{PanelMode, Scp1Client};
+use std::io::{self, Read, Write};
+
+fn switch_to_multi(port: &mut (impl Read + Write)) -> io::Result<PanelMode> {
+    let mut sampler = Scp1Client::connect_hybrid_metadata(port, 6)?;
+    sampler.set_panel_mode(PanelMode::Multi)
+}
+```
+
+For Single program selection, use `Scp1Client::single_program_number()` to
+read Misc byte 55, or `Scp1Client::set_single_program_number(number)` to
+change it. Switching the selection requires Single or Single + Edit, writes
+at most once, and verifies the selected number. This is a zero-based MIDI
+number (0–127), not a `PLIST` index; the panel displays 1–128. All Programs
+sharing the number become active, and a number without a Program is allowed.
+No Program header or Multi Part is changed. Keep the sampler idle and do not
+operate its panel concurrently. Read the selection again after an error before
+retrying. The byte 55 mapping comes from S3000XL measurements in `s3ked`;
+do not assume it applies to other models.
+
+```rust
+use bluescsi_akai_client::Scp1Client;
+use std::io::{self, Read, Write};
+
+fn select_single(port: &mut (impl Read + Write), number: u8) -> io::Result<u8> {
+    let mut sampler = Scp1Client::connect_hybrid_metadata(port, 6)?;
+    sampler.set_single_program_number(number)
+}
+```
+
+The port must already be open with finite I/O timeouts. SCP1 still uses USB
+CDC, but the crate handles the handshake, binary framing, SCSI and SysEx.
+Drop DTR and close the port before reopening it in text mode.
+
+To read the Program only when the panel is in the Single family, use
+`let mode = sampler.panel_mode()?;` then `sampler.read_single_program(mode)?`
+on an `AkaiTextClient`. This reads `GDAT` (`SELPNM`), then matches the MIDI
+Program number against `PLIST`/`PDAT` to return its name and volatile list
+index. `GDAT` alone still reports the retained Single selection in Multi mode.
+Confirmed non-Single modes produce `Ok(None)` without Program queries;
+`PanelMode::Unknown` and failed or ambiguous lookups return `Err`.
+
 ```rust
 use bluescsi_akai_client::{AkaiTextClient, SampleInfo};
 use std::io::{self, Read, Write};
