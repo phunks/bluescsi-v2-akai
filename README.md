@@ -2,13 +2,15 @@
 
 **Firmware documentation:** Start with the [quick start and firmware overview](docs/firmware.md) or the [USB CDC protocol reference](docs/cdc-protocol.md). Run `just docs` to generate the HTML manual and source reference at `build/docs/html/index.html`.
 
-**For client developers:** See the Rust [`bluescsi-akai-client` crate](rust/akai-client/README.md). Use `Scp1Client` for PCM and sample metadata over [SCP1 passthrough](#scp1-passthrough-quick-start), or `AkaiTextClient` for sample metadata on a port in AKAI text mode.
+**GitHub Pages:** [Firmware manual (C++)](https://phunks.github.io/bluescsi-v2-akai/) · [Rust client API](https://phunks.github.io/bluescsi-v2-akai/rust/bluescsi_akai_client/)
+
+**For client developers:** See the Rust [`bluescsi-akai-client` crate](rust/akai-client/README.md). Use `Scp1Client` for PCM downloads over SCP1, and `AkaiTextClient` for AKAI text operations and split-control PCM uploads. Both clients support sample metadata.
 
 This experimental firmware patch uses a BlueSCSI v2 (2023.9a or later) as a SCSI initiator to control AKAI samplers from a computer over USB CDC serial. You do not need a VST plug-in, Rust, or the host CLI to build the firmware. See `LICENSE` for the upstream license.
 
 ## Verified SCP1 round trip
 
-In one RP2040 hardware run, `Scp1Client::append_sample()` wrote **64 KiB of PCM** to a new slot and verified the header and every PCM byte on readback in **517.382 ms**. That time includes the append's preflight, Bulk setup and exit, and verified readback, but not the initial connection. It is not a one-way transfer rate or a benchmark of the release UF2. See the [hardware round-trip guide](docs/bluescsi-akai-roundtrip.md#direct-scp1-verify-an-append-with-the-rust-client) for the build and measurement details.
+In one RP2040 hardware run, the now-deprecated `Scp1Client::append_sample()` wrote **64 KiB of PCM** to a new slot and verified the header and every PCM byte on readback in **517.382 ms**. That time includes the append's preflight, Bulk setup and exit, and verified readback, but not the initial connection. It is not a measurement of split-control upload, a one-way transfer rate, or a benchmark of the release UF2. See the [hardware round-trip guide](docs/bluescsi-akai-roundtrip.md#direct-scp1-verify-an-append-with-the-rust-client) for the build and measurement details.
 
 ## SCP1 passthrough quick start
 
@@ -16,12 +18,7 @@ In one RP2040 hardware run, `Scp1Client::append_sample()` wrote **64 KiB of PCM*
 
 Use a UF2 built with `just build-pico-release` from this revision. It includes SCP1 streaming reads for the Rust client without extra build flags. Merge [`bluescsi-akai.example.ini`](bluescsi-akai.example.ini) into `bluescsi.ini` on the SD card for **Hybrid** (AKAI text and SCP1), then reboot. Use [`bluescsi-passthrough.example.ini`](bluescsi-passthrough.example.ini) instead if your client expects **SCP1 only**. Use a dedicated SCSI bus with no other initiators: a failed transfer can reset the bus.
 
-| INI mode | Connection |
-| --- | --- |
-| `InitiatorScsiBridge=true`, `InitiatorScsiBridgePIO=true`, `InitiatorAkaiCdcText=false` | **SCP1 only:** use `Scp1Client::connect(port, 6)`. The USB serial port remains active. |
-| Same bridge settings, with `InitiatorAkaiCdcText=true` | **Hybrid:** use `Scp1Client::connect_hybrid(port, 6)`. It sends `SCP1BEGIN` before the binary probe on the same port. |
-
-Run `list_samples()` first to check the sampler without writing. For PCM, use `download_pcm()` and `append_sample()` on `Scp1Client`. These use SCP1, not the legacy `SCP1WRITE`/`BPSRT` route. Older UF2s use `InitiatorAkaiSerial` as the text-mode key; see the [firmware guide](docs/firmware.md#usb-serial-is-the-connection-scp1-is-a-protocol).
+Run `list_samples()` first to check the sampler without writing. For PCM downloads, use `Scp1Client::download_pcm()`. For PCM uploads, start in Hybrid text mode and use `AkaiTextClient::prepare_split_append()` followed by `append_split_prepared()`, without sending `SCP1BEGIN`. See the [firmware guide](docs/firmware.md#choose-a-path-by-operation) for the mode settings and which client to use for each operation.
 
 For a read-only check of the bridge in **SCP1-only** mode without the Rust client, replace the example port with your BlueSCSI CDC port:
 
@@ -50,15 +47,16 @@ If the same patch is already applied, the recipe reuses the clone. If it finds o
 
 ### AKAI sampler compatibility
 
-**Only the S2000 and CD3000XL were tested on hardware.** That does not mean every feature was tested on both models. **The EB-16 effects board and IB-304F expansion board have not been tested.** The other samplers below are likely candidates, not confirmed compatible models. Start with read-only commands such as `LIST` and use disposable RAM data for any write tests.
+**The standard hardware write suite has passed on the S2000, S3200XL, and CD3000XL.** These results cover only the suite's tested operations, not every feature or bit-for-bit restoration of every Sample header. **The EB-16 effects board and IB-304F expansion board have not been tested.** Start with read-only commands such as `LIST` and use disposable RAM data for any write tests.
 
 | Model | Approx. introduction | Sampler generation | Display and hardware notes | Firmware test status |
 | --- | --- | --- | --- | --- |
 | S3000 / S3200 (non-XL) | 1993 | Original 3000 series; earlier DSP generation | Large LCD and eight individual outputs; the S3200 adds built-in effects. | Likely candidates; untested |
 | S2000 | 1995 | XL-era architecture; related to the S3000XL and S3200XL | Two-line LCD and stereo output as standard; optional expansion adds individual outputs. | Tested |
 | S3000XL | Mid-1990s | XL series; later DSP generation | Large graphic LCD and eight individual outputs. Check the specific unit for digital I/O and fitted options. | Likely candidate; untested |
-| S3200XL | Mid-1990s | XL series; later DSP generation | Large graphic LCD; the XL counterpart to the original S3200, not the same sampler. | Likely candidate; untested |
 | CD3000XL | Mid-1990s | XL series | Rack sampler with a built-in CD-ROM drive. | Tested |
+| S3200XL | Mid-1990s | XL series; later DSP generation | Large graphic LCD; the XL counterpart to the original S3200, not the same sampler. | OS 1.50 and 2.00 (`STAT`): all seven write stages passed and automatic Single → Multi verified by readback. [Sample header differences recorded; audio not tested](docs/bluescsi-akai-roundtrip.md#s3200xl-validation-checklist). |
+
 
 Tried another sampler, OS version, or BlueSCSI setup? [Please share your hardware test results](docs/bluescsi-akai-roundtrip.md#verified-hardware-runs), even if only some stages ran or passed.
 
@@ -345,7 +343,7 @@ Changes to multiple fields are not a single transaction. If an error occurs, ear
 
 ## Read and write settings on AKAI hardware
 
-Use the [hardware write suite](docs/bluescsi-akai-roundtrip.md#compare-samplers-with-the-same-write-suite) to run the same real-device tests on different sampler models with a single command. Its seven standard stages passed on **S2000 OS 1.02** and **CD3000XL OS 1.52**. See the guide for what the suite leaves in RAM and which features are outside that result.
+Use the [hardware write suite](docs/bluescsi-akai-roundtrip.md#compare-samplers-with-the-same-write-suite) to run the same real-device tests on different sampler models with a single command. See the [verified runs](docs/bluescsi-akai-roundtrip.md#verified-hardware-runs) for tested models, OS versions, and readback exceptions. The guide also explains what the suite leaves in RAM and what it does not test.
 
 See the [hardware round-trip test guide](docs/bluescsi-akai-roundtrip.md). The Python 3 CLI in `tools/` uses only the standard library. It reads Samples, Programs, and Keygroups over USB CDC; `suite --sample ROUNDTRIP --apply` verifies settings writes and readback on disposable data. Omitting `--apply` makes it read-only. Use the [compatibility table above](#akai-sampler-compatibility) for the confirmed hardware test scope; older model labels in the round-trip notes are not additional compatibility evidence.
 

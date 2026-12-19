@@ -1,8 +1,44 @@
 # BlueSCSI AKAI hardware round-trip tests
 
-## Direct SCP1: verify an append with the Rust client
+## Hybrid: verify a split-control append
 
-Use the [SCP1 build and INI settings](firmware.md#build-and-install) and the
+Use the Hybrid build and INI settings in [the firmware guide](firmware.md). Back
+up the sampler, keep other clients disconnected, and use a unique test name
+and a disposable mono PCM16LE sample. This test appends to RAM and leaves the
+test sample there; it does not save to disk or clean up automatically.
+
+1. Open a fresh raw CDC port with finite timeouts and connect using
+   `AkaiTextClient::connect(&mut port)`. Do not send `SCP1BEGIN`.
+2. Call `prepare_split_append()` to check the firmware capabilities and
+   capture the sample inventory. Then call
+   `append_split_prepared(&plan, name, rate, pcm, |_| ControlFlow::Continue(()))`
+   (`ControlFlow` is from `std::ops`). Pass raw PCM bytes, not a WAV header.
+3. Success means the sample list, new header, and all PCM bytes passed
+   readback checks. Use the full-verification API for this test, not the
+   `_fast` variant. The port is back in text mode after a successful write;
+   on failure, close it and inspect RAM before trying again.
+
+The split-control section of the [protocol reference](cdc-protocol.md)
+describes the capability checks and timings. To run the equivalent kind of
+write/readback test with the Python CLI, set `PORT` to the USB serial device
+and choose a name that is not already in RAM:
+
+```sh
+python3 tools/bluescsi_akai_passthrough.py "$PORT" --hybrid \
+  upload 'SPLIT TEST' tests/sine_mono_22050.wav --roundtrip-timing --apply
+```
+
+Run from the repository root. `--apply` permits the RAM write. The CLI uses
+`SCP1WRITE` for the upload and `BPSRT` for timed PCM readback.
+
+## Historical direct SCP1 append measurement
+
+The procedure below describes the recorded direct upload, not the
+recommended workflow. `Scp1Client::append_sample()` is deprecated; use
+the Hybrid procedure above for new upload tests. Direct SCP1 metadata and
+PCM downloads are still supported.
+
+Use the SCP1 build and INI settings in [the firmware guide](firmware.md) and the
 [`bluescsi-akai-client` crate](https://github.com/phunks/bluescsi-v2-akai/tree/main/rust/akai-client). On a fresh raw
 CDC port, use `Scp1Client::connect(port, 6)` for SCP1-only firmware settings,
 or `Scp1Client::connect_hybrid(port, 6)` when AKAI text commands are enabled
@@ -32,8 +68,8 @@ measurement of the release UF2. Report those metrics separately if measured.
 
 ## AKAI text protocol: sampler feature tests
 
-The Python suites below check the older firmware-driven AKAI text path, not
-direct SCP1. Enable `InitiatorAkaiCdcText=true` (or `InitiatorAkaiSerial=true`
+The Python suites below exercise firmware-driven AKAI text features, not
+SCP1 or split-control upload. Enable `InitiatorAkaiCdcText=true` (or `InitiatorAkaiSerial=true`
 on builds before the rename). Select `--model` manually for the connected
 sampler. The CLIs read the OS version from `STAT`; `--os-version` is an
 optional override. If unavailable, the report records no OS version without
@@ -47,16 +83,19 @@ Use `tools/bluescsi_akai_hardware_suite.py` to run the same stages on a CD3000XL
 
 | Sampler | OS | Result with `--apply` |
 | --- | --- | --- |
-| S2000 | 1.02, 2.0 | All seven standard stages passed (`summary.complete: true`). |
+| S2000 | 1.02, 2.00 | All seven standard stages passed (`summary.complete: true`). |
 | CD3000XL | 1.52 | All seven standard stages passed (`summary.complete: true`). |
+| CD3000XL | 2.00 | All seven standard stages passed (`summary.complete: true`). The existing Program assignment on Part 1 was restored. |
+| S3200XL | 1.50 | All seven standard stages passed (`summary.complete: true`). Automatic Single → Multi verified by readback. The [Sample header was not restored byte-for-byte](#s3200xl-validation-checklist). |
+| S3200XL | 2.00 | All seven standard stages passed (`summary.complete: true`). Automatic Single → Multi verified by readback. An assignment to empty Part 2 was verified and retained. |
 
-Both successful runs changed and restored the existing Program assignment on Part 1 via SCSI. These results do not establish support for assigning a Program to an empty Part: a separate CD3000XL run created the test Program but Part 2 remained empty after the SCSI Program Change.
+The runs that used Part 1 changed and restored its existing Program assignment via SCSI, including an initial S3200XL OS 2.00 run that passed the assignment stage before the host timed out later. The completed S3200XL OS 2.00 run verified assignment to empty Part 2 without changing other Parts. In a separate CD3000XL run, Part 2 remained empty after the SCSI Program Change.
 
 **Tried a different sampler, OS version, or BlueSCSI setup?** Please share your results in [GitHub Issues](https://github.com/phunks/bluescsi-v2-akai/issues/new). Include the sampler model, OS version shown on the front panel, BlueSCSI board model and firmware build, and the suite options you used. Passes, failures, and partial runs are all useful. Paste the JSONL `summary` and any relevant error lines if available; redact local paths and serial device names before posting.
 
 ### Run the suite
 
-Before running, back up RAM, close other clients, and select **Multi** mode on the sampler. Use a resident one-Keygroup Program as a read-only template and disposable Multi data. By default, Program assignment auto-selects a Part with a restorable assignment (unique MIDI Program number and unshared MIDI channel). If none exists, it assigns a fresh Program to an empty Part with an unshared MIDI channel and **leaves that assignment and Program in RAM**; it never overwrites an assignment it cannot restore. By default the pitch test uses Part 1. Pass `--multi-part` to restrict both tests to a specific Part. Enable the write capabilities in `bluescsi-akai.example.ini` for the stages below; output/FX flags are only needed for optional routing tests.
+Before running, back up RAM and close other clients. Use a resident one-Keygroup Program as a read-only template and disposable Multi data. By default, Program assignment auto-selects a Part with a restorable assignment (unique MIDI Program number and unshared MIDI channel). If none exists, it assigns a fresh Program to an empty Part with an unshared MIDI channel and **leaves that assignment and Program in RAM**; it never overwrites an assignment it cannot restore. By default the pitch test uses Part 1. Pass `--multi-part` to restrict both tests to a specific Part. The stage capabilities are enabled by default in current AKAI text firmware; check for explicit `false` overrides and look under **Optional features** in the [protocol reference](cdc-protocol.md) if a capability is missing. Output/FX routing tests require explicit CLI opt-in.
 
 ```sh
 # Run from the repository root. Set PORT and use the OS displayed on the connected unit.
@@ -65,7 +104,7 @@ python3 "$SUITE" "$PORT" --model CD3000XL --apply
 python3 "$SUITE" "$PORT" --model S2000 --apply
 ```
 
-Run only the line for the connected model. With `--apply`, the suite waits for you to select **Multi** on the front panel and type `MULTI` in an interactive terminal before opening the serial port. It cannot detect the panel mode. Enter alone or Ctrl-C cancels without connecting; piped input is not accepted. Omit `--apply` for a read-only preflight without confirmation; the rename and link stages need fixtures created during an applied run and are `not-run` in preflight. If no eligible assignment Part is found, the report lists the rejected Parts and reasons, marks assignment `not-run`, and continues with the other stages. The command still exits nonzero to indicate incomplete coverage.
+Run only the line for the connected model. With `--apply`, S3200XL OS 1.50 and 2.00 use the automatic Multi check described below. For other OS versions or models, select **Multi** on the front panel and type `MULTI` in an interactive terminal; pass `--manual-multi` on S3200XL to use this path. Enter alone or Ctrl-C cancels without connecting; piped input is not accepted in manual mode. Omit `--apply` for a read-only preflight without panel switching or confirmation; the rename and link stages need fixtures created during an applied run and are `not-run` in preflight. If no eligible assignment Part is found, the report lists the rejected Parts and reasons, marks assignment `not-run`, and continues with the other stages. The command still exits nonzero to indicate incomplete coverage.
 
 The stages cover:
 
@@ -80,6 +119,41 @@ The stages cover:
 The printed report path contains a JSONL log with model, OS and a per-stage status (`pass`, `fail`, `preflight-ok`, or `not-run`). `summary.complete: true` means every stage in the applied run passed, not that every firmware feature was tested. A failure stops subsequent stages; inspect the log and sampler RAM before retrying. The provisioned Program and three Samples stay in RAM. A new assignment to an empty Part also leaves its test Program in RAM. Remove the test fixtures manually before reusing the same `--prefix`, or select a new unused prefix.
 
 **Outside the standard suite:** Sample deletion, standalone Keygroup deletion, RAM exhaustion, transfer interruption, external MIDI input, and audible playback. No external MIDI interface is required: the Multi assignment stage uses SCSI and verifies the result by readback, not by listening. Individual Part output/FX tests require explicitly passing `--multi-routing` / `--multi-fx` and matching hardware; neither option was used in the verified runs above. Program and Multi-header FX are outside the suite.
+
+### S3200XL validation checklist
+
+**Verified result:** All seven standard stages passed on S3200XL OS `1.50` (`STAT`) with AKAI firmware `0.3.0` (reported patch ID `1e9568990e1e555319afb77c18b8f387c2932521`). With the default routing/FX options, the suite switched the sampler from Single to Multi and verified the display, page, and playback-mode registers before running the write stages (`switched: true`). The mono fixture matched the reference PCM and its PCM was unchanged after editing. Audible playback, physical MIDI, and the separate Hybrid/SCP1 PCM checks below are not part of this result.
+
+**OS 2.00 result:** All seven stages passed on the same AKAI firmware build. With no front-panel input, the suite verified that playback mode, display mode, and page changed from `(0, 0, 0x0000)` to `(1, 2, 0x0002)` before writing. The mono PCM matched the reference and was unchanged after editing. The test assigned and retained `BS RT 000` on previously empty Part 2, verifying that the other Parts were unchanged during assignment.
+
+**Header verification caveat:** On OS 1.50, two `SSET` calls changed the inactive Loop 5 AT from `00000000` to `007d6000` and then `e05d8000`, with its Dwell still zero. The report recorded `header_restored_exactly: false`, with offsets `44`, `86`, `87`, and `88` still different: the cleared Loop 1 length was `1` instead of `0`, and the inactive Loop 5 AT remained changed. ROM analysis identified the AT bytes as two words derived from the corresponding active loop's 32.16 length. The current S3200XL suite computes and checks those words after `SSET` and during `XSET` loop edits. The OS 1.50 readbacks passed the new checks in offline replay, and the OS 2.00 run passed the checks on hardware. On OS 2.00 the same `SSET` offsets differed after restore; `XSET` reported differences at offsets `86`, `87`, `88`, `99`, `100`, `111`, `112`, `123`, and `124` within the inactive loop AT fields.
+
+1. Set `PORT` to the BlueSCSI CDC device and use the [Hybrid configuration](firmware.md). Record the front-panel OS, `STAT`, `FWVER`, and the board and installed options. Back up the sampler, use disposable RAM data, and close other clients. From the repository root, run the two preflight commands below. Use an unused test prefix.
+
+   ```sh
+   RUN=$(mktemp -d /tmp/akai-s3200xl.XXXXXX)
+   TOOL="$PWD/tools/bluescsi_akai_roundtrip.py"
+   SUITE="$PWD/tools/bluescsi_akai_hardware_suite.py"
+   python3 "$TOOL" "$PORT" --model S3200XL --report "$RUN/baseline.jsonl" baseline
+   python3 "$SUITE" "$PORT" --model S3200XL --prefix S32RT
+   ```
+
+2. If preflight succeeds, run the write suite. With S3200XL OS 1.50 or 2.00 reported by `STAT`, `--apply` uses SCP1 to check the display, page and playback mode. It skips the key if already in plain Multi; from plain Single it sends the Multi key press/release and verifies all three values before reopening CDC in text mode. No prompt is required and the unit is left in Multi. Unknown or inconsistent states stop the suite before RAM writes. Use `--manual-multi` to select Multi yourself and confirm with `MULTI` (required on other S3200XL OS versions). Save `report.jsonl`; record the seven stage statuses and `summary.complete`. On failure, stop and inspect RAM before continuing.
+
+   ```sh
+   python3 "$SUITE" "$PORT" --model S3200XL --prefix S32RT --apply
+   ```
+
+3. Test the [Hybrid split-control append](#hybrid-verify-a-split-control-append) with a different unused sample name. Separately, run the SCP1 streaming read benchmark below with the new sample's zero-based slot from `LIST`; set `SLOT` before running it. The append checks text-mode readback, while the benchmark checks SCP1 PCM against the original WAV.
+
+   ```sh
+   python3 "$PWD/tools/bluescsi_akai_passthrough.py" "$PORT" --hybrid \
+     benchmark "$SLOT" "$PWD/tests/sine_mono_22050.wav" --pcm-in --runs 1 --pipeline 1
+   ```
+
+4. Use the front panel to select Single and Multi and verify playback of a known test Program through MIDI IN and the stereo outputs. Record the physical result separately from SCSI readback. Compare read-only `MODE`/`MODEPAGE` with the panel if testing those APIs. The suite's Multi check does not verify other host-driven keys or page navigation. Record individual outputs, FX, and other optional tests separately as tested or not run.
+
+5. Preserve the reports, then remove only the disposable test objects or reload the backup. Update the README compatibility row with the observed scope; a complete suite result does not imply playback, optional hardware, or every firmware path passed.
 
 ## Setup and read-only checks
 
@@ -119,7 +193,7 @@ python3 "$TOOL" "$PORT" --model "$MODEL" \
 
 The suite opens USB CDC once and tests, in order: Trim, Loop, and PCM; **valid `XSET` edits and rejection of out-of-range loops**; assignment to empty Zones; Program and Keygroup settings; and the `E_FREQ` regression. `suite --phase sample` runs the two Sample stages, while `suite --phase settings` does not write to Samples. The full suite, the Sample phase, and `provision-suite` **check `XSETCAPS` before the first write** and require `InitiatorAkaiSampleEdit=true`. Numeric settings are restored individually; new Zone assignments are left in place. The report records a `suite-skip` reason for already assigned Zones or fields with no alternative valid value. The suite stops on failure and records `suite-pass` only if all stages pass.
 
-The expanded coverage has been tested with host-side mocks. The table below lists the individual tests confirmed on S3000XL OS 1.52 hardware. The full end-to-end workflow and S2000 suite have not been validated on hardware. No other projects, DAW, or third-party Python packages are required.
+The software checks also run against host-side mocks. The individual measurements below are from S3000XL OS 1.52; the seven-stage hardware suite runs recorded above cover S2000 and CD3000XL. These results do not cover every option or every firmware build. No other projects, DAW, or third-party Python packages are required.
 
 ### Test a named Program with multiple Keygroups
 
@@ -216,7 +290,7 @@ python3 "$TOOL" "$PORT" --model "$MODEL" \
   --wav "$WAV" --sample ROUNDTRIP --program 'RT MULTI' --keygroup 1 --multi-part 1 --apply
 ```
 
-`provision-suite` uses `PCM` (SDS) to verify the upload immediately after the Bulk transfer. At the start of the Sample stage it compares every byte from `BPCM`, `PCM`, and the original WAV. The included WAV has 3,003 frames and crosses the 2,048-frame `BPCM` boundary. Bulk upload requires `InitiatorAkaiBulkUpload=true`, Program creation requires `InitiatorAkaiWorkCreate=true`, and adding a Keygroup requires `InitiatorAkaiKeygroupAdd=true`. `--multi-part` adds setting changes and restoration for an existing disposable Part; it does not assign the new Program to that Part. Enable individual output and FX tests with `--multi-routing` and `--multi-fx`, respectively. Automatic provisioning has not been validated on hardware.
+`provision-suite` uses `PCM` (SDS) to verify the upload immediately after the Bulk transfer. At the start of the Sample stage it compares every byte from `BPCM`, `PCM`, and the original WAV. The included WAV has 3,003 frames and crosses the 2,048-frame `BPCM` boundary. Bulk upload requires `InitiatorAkaiBulkUpload=true`, Program creation requires `InitiatorAkaiWorkCreate=true`, and adding a Keygroup requires `InitiatorAkaiKeygroupAdd=true`. `--multi-part` adds setting changes and restoration for an existing disposable Part; it does not assign the new Program to that Part. Enable individual output and FX tests with `--multi-routing` and `--multi-fx`, respectively. The standard hardware suite above runs `provision-suite` as one of its stages.
 
 ## Compare Bulk reads with SDS
 
@@ -294,7 +368,7 @@ python3 "$TOOL" "$PORT" --model "$MODEL" \
 
 The test reads back a fresh header after each stage: Trim, set Loop 1, clear Loop 1, and restore Trim. It also sends three invalid Trim requests (end position equal to the frame count, start and end reversed, and a range that excludes an active loop), and checks that the firmware rejects them without changing the header. It compares every PCM byte before and after the test. Without `--reference-wav`, this checks only that PCM stayed unchanged, not that it matches the original waveform. Samples of 801 frames or more require multiple `PCM` requests.
 
-On the CD3000XL, the test allows normalization of AT for unused Loop 5 (offsets 86–89). On the S2000 and S3000XL, it allows this only after `SSET`. In all cases, the loop's Dwell must be zero both in the write and on readback, and all other bytes must match. The report logs the accepted difference. On S2000 OS 1.02, AT was observed to change from `00000000` to `007d6000` after `SSET`. Checks for `TSET` and `CSET` are not relaxed on the S2000.
+The same `SSET` and loop-edit `XSET` readback rule applies regardless of sampler model or OS version. For each active loop's corresponding inactive slot, the AT words must match either the request or the ROM-derived result computed from the requested 32.16 loop length. The paired slot's Dwell must remain zero, and this rule does not relax checks for `TSET` or `CSET`. The suite still reports exact header restoration separately. A sampler that produces a different value fails verification; a shared rule does not establish compatibility with untested hardware.
 
 On S3000XL OS 1.52, `ROUNDTRIP` read back as 22,628 frames with `SSPAIR=ffff` and an unused Loop 1 length of `0`. The test sends length `1` to `CSET`, as required by the firmware. Only if the original length was `0` does the test accept either `0` or `1` after clearing, provided the other loop fields remain disabled. The final report records `header_restored_exactly` and the differing offsets separately, so `0 → 1` is not reported as an exact restoration.
 

@@ -221,9 +221,12 @@ int main()
     scp1 = false;
     assert(run("PING\n", 7, true, &scp1) == "AKAI-LIST-1\n" && !scp1);
 
-    assert(run("FWVER\nPING\n", 6) == "OK {\"firmware_version\":\"2026.08.18-dev\","
-           "\"akai_firmware_version\":\"0.2.0\",\"akai_patch_id\":\"" AKAI_PATCH_ID "\","
-           "\"akai_api_version\":1,\"bulk_timing\":false}\nAKAI-LIST-1\n");
+    // The release version changes independently of the FWVER response schema.
+    const std::string expectedVersion = std::string("OK {\"firmware_version\":\"" BLUE_FW_VERSION "\","
+           "\"akai_firmware_version\":\"") + akaiFirmwareVersion +
+           "\",\"akai_patch_id\":\"" AKAI_PATCH_ID "\","
+           "\"akai_api_version\":1,\"bulk_timing\":false}\nAKAI-LIST-1\n";
+    assert(run("FWVER\nPING\n", 6) == expectedVersion);
     assert(run("FWVER extra\n") == "ERR invalid-command\n");
     assert(scsiCommands == 0);
     assert(run("CANCELCAPS\nCANCEL\n") == "AKAI-TRANSFER-CANCEL-1\nOK IDLE\n");

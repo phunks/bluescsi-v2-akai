@@ -13,6 +13,43 @@ pico_sdk_dir := "ext/pico-sdk"
 default:
     @just --justfile "{{justfile()}}" --list
 
+# Set the AKAI firmware release version and its FWVER documentation example.
+set-firmware-version version:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd {{quote(root_dir)}}
+    python3 - "$1" <<'PY'
+    from pathlib import Path
+    import re
+    import sys
+
+    version = sys.argv[1].encode()
+    release = rb"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
+    if not re.fullmatch(release, version):
+        sys.exit("Expected MAJOR.MINOR.PATCH (for example, 0.3.1).")
+
+    targets = (
+        (Path("patches/bluescsi-akai.patch"),
+         rb'^\+constexpr char akaiFirmwareVersion\[\] = "(' + release + rb')";'),
+        (Path("docs/cdc-protocol.md"),
+         rb'^OK \{"firmware_version":"[^"\r\n]+","akai_firmware_version":"(' + release + rb')"'),
+    )
+    updates = []
+    for path, pattern in targets:
+        content = path.read_bytes()
+        matches = list(re.finditer(pattern, content, re.MULTILINE))
+        if len(matches) != 1:
+            sys.exit(f"Expected exactly one firmware version in {path}; no files changed.")
+        start, end = matches[0].span(1)
+        if content[start:end] != version:
+            updates.append((path, content[:start] + version + content[end:]))
+
+    for path, content in updates:
+        path.write_bytes(content)
+        print(f"Updated {path}")
+    print(f"AKAI firmware version: {version.decode()}")
+    PY
+
 # Clone upstream on first use, then apply the AKAI patch to the pinned commit.
 setup-bluescsi rev=upstream_rev:
     #!/usr/bin/env bash
@@ -139,13 +176,35 @@ setup-pico-sdk:
     echo "Pico SDK ready: $sdk"
 
 # Build a UF2 for the original Pico (RP2040), fetching the Pico SDK if needed.
-build-pico rev=upstream_rev *cmake_args: (setup-bluescsi rev)
+build-pico rev=upstream_rev *cmake_args:
     #!/usr/bin/env bash
     set -euo pipefail
     rev=$1
     shift
     cd {{quote(root_dir)}}
+    src="$PWD/{{source_dir}}"
+    patch_id=$(git hash-object --no-filters patches/bluescsi-akai.patch)
     out="$PWD/build/firmware/$rev"
+    if [[ "${AKAI_IMPORT_PROFILE:-0}" == 1 ]]; then
+        src="$PWD/build/akai-profile/base-$rev"
+        just --justfile {{quote(justfile())}} --set source_dir "build/akai-profile/base-$rev" setup-bluescsi "$rev"
+        overlay="$PWD/patches/akai-import-profile.patch"
+        # Apply the overlay in a disposable working tree, never in ext/bluescsi-v2.
+        tmp=$(mktemp -d "$PWD/build/akai-profile/work.XXXXXX")
+        trap 'rm -rf -- "$tmp"' EXIT
+        git clone --quiet --shared --no-checkout "$src" "$tmp"
+        git -C "$tmp" checkout --quiet --detach "$rev"
+        git -C "$tmp" apply --index "$PWD/patches/bluescsi-akai.patch"
+        git -C "$tmp" apply --index "$overlay"
+        src="$tmp"
+        patch_id=$(cat patches/bluescsi-akai.patch "$overlay" | git hash-object --stdin)
+        out="$out/import-profile"
+        # CMake caches its source directory; this build tree is disposable too.
+        build_copy="$tmp/build"
+        set -- "$@" -DAKAI_IMPORT_PROFILE=ON
+    else
+        just --justfile {{quote(justfile())}} setup-bluescsi "$rev"
+    fi
     if [[ -z "${PICO_SDK_PATH:-}" ]]; then
         just --justfile {{quote(justfile())}} setup-pico-sdk
         PICO_SDK_PATH="$PWD/{{pico_sdk_dir}}"
@@ -159,15 +218,19 @@ build-pico rev=upstream_rev *cmake_args: (setup-bluescsi rev)
         out="$out/bulk-timing"
         set -- "$@" -DAKAI_BULK_TIMING=ON
     fi
-    cmake -S "$PWD/{{source_dir}}" -B "$out" \
+    cmake -S "$src" -B "${build_copy:-$out}" \
         -DPICO_SDK_PATH="$PICO_SDK_PATH" -DPICO_BOARD=pico \
         -DBLUESCSI_TARGET=Pico -DCMAKE_BUILD_TYPE=Release "$@" \
-        -DAKAI_PATCH_ID="$(git hash-object --no-filters patches/bluescsi-akai.patch)"
-    cmake --build "$out" --parallel 4
+        -DAKAI_PATCH_ID="$patch_id"
+    cmake --build "${build_copy:-$out}" --parallel 4
+    if [[ -n "${build_copy:-}" ]]; then
+        mkdir -p "$out"
+        cp "$build_copy/BlueSCSI_Pico.uf2" "$out/BlueSCSI_Pico.uf2"
+    fi
     test -s "$out/BlueSCSI_Pico.uf2"
     printf '%s\n' "$out/BlueSCSI_Pico.uf2"
 
-# Build the supported 0.2.x release configuration for AKAI CDC and SCP1.
+# Build the release configuration for AKAI CDC and SCP1.
 build-pico-release rev=upstream_rev *cmake_args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -187,6 +250,12 @@ build-pico-bulk-timing rev=upstream_rev *cmake_args:
     #!/usr/bin/env bash
     set -euo pipefail
     AKAI_BULK_TIMING=1 just --justfile {{quote(justfile())}} build-pico "$@"
+
+# Build a separate release-configured UF2 with opt-in AKP wait profiling.
+build-pico-import-profile rev=upstream_rev *cmake_args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    AKAI_IMPORT_PROFILE=1 just --justfile {{quote(justfile())}} build-pico-release "$@"
 
 # Generate the English firmware manual and source reference.
 docs rev=upstream_rev:
@@ -236,6 +305,9 @@ test-akai rev=upstream_rev: (setup-bluescsi rev)
     "${CXX:-c++}" -std=c++17 -I"$PWD/{{source_dir}}/src" \
         tests/test_akai_global.cpp -o build/test_akai_global
     ./build/test_akai_global
+    "${CXX:-c++}" -std=c++17 -I"$PWD/{{source_dir}}/src" \
+        tests/test_akai_panel.cpp -o build/test_akai_panel
+    ./build/test_akai_panel
     "${CXX:-c++}" -std=c++17 -I"$PWD/{{source_dir}}/src" \
         tests/test_akai_hardware.cpp -o build/test_akai_hardware
     ./build/test_akai_hardware

@@ -1,24 +1,110 @@
 //! AKAI sampler client API for an already-open, raw BlueSCSI CDC connection.
 //!
-//! The caller owns the port, timeouts and sampler inventory. Use exclusively
+//! The caller owns the port and timeouts. Use exclusively
 //! during each transfer. On transfer errors, stop and reconnect before sending
 //! more commands; after a failed upload, inspect sampler RAM before retrying.
 
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 
+pub mod editing;
+mod firmware;
+mod hardware;
+#[cfg(all(feature = "macos-transport", target_os = "macos"))]
+pub mod macos_transport;
+pub mod metadata;
+pub mod operations;
+mod panel;
+pub mod program;
 mod sample;
+mod sample_header;
 mod scp1;
+pub mod settings;
 mod text;
-pub use sample::{GroupedSampleEntry, SampleInfo, SampleListEntry, SampleMemory};
-pub use scp1::{
-    AppendError, AppendProgress, AppendResult, PreparedAppend, Scp1Capabilities, Scp1Client,
+pub mod transfer;
+pub mod waveform;
+pub use firmware::{
+    CancelOutcome, Capability, FirmwareVersion, UploadBoundary, UploadSession, HYBRID_TEARDOWN,
 };
+pub use hardware::{HardwareStatus, Presence};
+pub use panel::{MultiPage, PanelMode, PanelPage, PanelState, ProgramEditPage, SinglePage};
+pub use sample::{
+    scan_inventory, select_sample_for_play, AkaiCatalog, AuditionFrame, GroupedSampleEntry,
+    SampleInfo, SampleInventory, SampleListEntry, SampleMemory,
+};
+pub use sample_header::{edit_cdc_sample, HeaderEdit, LoopSlot, SampleHeader, TRIM_LOOP_CONFLICT};
+pub use scp1::{
+    AppendError, AppendProgress, AppendResult, MetadataRequest, MidiSession, PreparedAppend,
+    Scp1Capabilities, Scp1Client, XlEffectsSnapshot,
+};
+pub use text::decode_hex;
+pub use text::pcm::{select_cdc_sample_for_play, CdcPcmMode};
 pub use text::timed_pcm::{probe_timed_pcm, read_timed_pcm_window, TIMED_PCM_WINDOW_FRAMES};
-pub use text::{AkaiTextClient, PreparedSplitAppend, SplitAppendResult};
+pub use text::{AkaiTextClient, PreparedSplitAppend, ProgramId, ReadError, SplitAppendResult};
+
+/// Wire codecs for clients that still handle raw AKAI SysEx replies.
+pub mod sysex {
+    pub use crate::sample::{
+        decode_header, decode_name, decode_names, decode_nibbles, decode_sample_list, display_name,
+        encode_name, encode_nibbles, header as sample_header, info as sample_info,
+        memory as sample_memory, payload, ALPHABET, NO_HEADER,
+    };
+}
+
+/// Non-bulk AKAI MIDI-over-SCSI CDBs, also usable by direct SCSI transports.
+pub mod scsi_midi {
+    use std::io;
+
+    /// Enable the sampler's MIDI-over-SCSI mode.
+    pub const ENABLE: [u8; 6] = [9, 0, 1, 0, 0, 0];
+    /// Disable the sampler's MIDI-over-SCSI mode.
+    pub const DISABLE: [u8; 6] = [9, 0, 0, 0, 0, 0];
+    /// Query the pending byte count; decode the reply with [`pending_bytes`].
+    pub const POLL: [u8; 6] = [13, 0, 0, 0, 0, 0];
+
+    pub(crate) fn cdb(op: u8, size: usize, bulk: bool) -> [u8; 6] {
+        let [_, a, b, c] = (size as u32).to_be_bytes();
+        [op, 0, a, b, c, if bulk { 0x80 } else { 0 }]
+    }
+
+    fn length_cdb(op: u8, size: usize) -> io::Result<[u8; 6]> {
+        if size == 0 || size > 0xff_ffff {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "AKAI transfer length must be 1..=16777215 bytes",
+            ));
+        }
+        Ok(cdb(op, size, false))
+    }
+
+    /// Build a CDB to send `size` MIDI bytes. Valid lengths are `1..=0xff_ffff`.
+    pub fn send(size: usize) -> io::Result<[u8; 6]> {
+        length_cdb(12, size)
+    }
+    /// Build a CDB to read `size` queued MIDI bytes. Valid lengths are `1..=0xff_ffff`.
+    pub fn read(size: usize) -> io::Result<[u8; 6]> {
+        length_cdb(14, size)
+    }
+
+    /// Decode the exactly three-byte, big-endian reply to [`POLL`].
+    pub fn pending_bytes(data: &[u8]) -> io::Result<u32> {
+        let [a, b, c] = *data else {
+            return Err(crate::invalid(format!(
+                "AKAI poll requires exactly 3 bytes, received {}",
+                data.len()
+            )));
+        };
+        Ok(u32::from_be_bytes([0, a, b, c]))
+    }
+}
 
 const MAX_STREAM_FRAMES: u32 = 32_768;
-const MAX_SAMPLE_FRAMES: u32 = 0xff_ffff;
+/// Largest frame count encoded by the 24-bit sample transfer protocol.
+pub const MAX_SAMPLE_FRAMES: u32 = 0xff_ffff;
+/// Frames per channel reserved for sampler allocation overhead.
+pub const RAM_RESERVE: usize = 8;
+/// Target ID supported by the Hybrid CDC/SCP1 firmware.
+pub const HYBRID_TARGET: u8 = 6;
 const MAX_LINE: usize = 384;
 const UPLOAD_WINDOW: usize = 8192;
 
@@ -26,6 +112,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+/// Sampler window and SCSI block sizes for legacy CDC bulk PCM streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[deprecated(
     note = "Legacy AKAI CDC read mode; use probe_timed_pcm/read_timed_pcm_window in CDC mode or Scp1Client::download_pcm in SCP1 mode"
@@ -41,29 +128,17 @@ pub enum ReadMode {
 
 #[allow(deprecated)] // Implementation of the legacy CDC API.
 impl ReadMode {
-    fn protocol(self) -> (&'static str, &'static str, &'static [u8], usize) {
+    fn protocol(self) -> (&'static str, Capability, usize) {
         match self {
-            Self::Standard => ("BPSR", "BPSRCAPS", b"AKAI-BULK-STREAM-1", 8192),
-            Self::Block4KiB => ("BPSR4", "BPSR4CAPS", b"AKAI-BULK-STREAM-4K-1", 8192),
-            Self::Wide => ("BPSRW", "BPSRWCAPS", b"AKAI-BULK-STREAM-WIDE-1", 16384),
+            Self::Standard => ("BPSR", Capability::BulkStream, 8192),
+            Self::Block4KiB => ("BPSR4", Capability::BulkStream4k, 8192),
+            Self::Wide => ("BPSRW", Capability::BulkStreamWide, 16384),
         }
     }
 }
 
 fn read_line(port: &mut (impl Read + ?Sized)) -> io::Result<Vec<u8>> {
-    let mut line = Vec::new();
-    for _ in 0..MAX_LINE {
-        let mut byte = [0];
-        port.read_exact(&mut byte)?;
-        if byte[0] == b'\n' {
-            return Ok(line);
-        }
-        line.push(byte[0]);
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "CDC reply line too long",
-    ))
+    text::read_line(port, MAX_LINE - 1)
 }
 
 fn expect(port: &mut (impl Read + ?Sized), expected: &[u8]) -> io::Result<()> {
@@ -81,14 +156,10 @@ fn expect(port: &mut (impl Read + ?Sized), expected: &[u8]) -> io::Result<()> {
     ))
 }
 
-fn require(
-    port: &mut (impl Read + Write + ?Sized),
-    query: &str,
-    capability: &[u8],
-) -> io::Result<()> {
-    writeln!(port, "{query}")?;
+fn require(port: &mut (impl Read + Write + ?Sized), capability: Capability) -> io::Result<()> {
+    writeln!(port, "{}", capability.probe())?;
     port.flush()?;
-    expect(port, capability)
+    expect(port, capability.reply())
 }
 
 /// Read at most 32,768 frames (64 KiB) with one CDC stream request.
@@ -111,8 +182,8 @@ pub fn download_pcm(
             "invalid stream frame range",
         ));
     }
-    let (command, query, capability, window_bytes) = mode.protocol();
-    require(port, query, capability)?;
+    let (command, capability, window_bytes) = mode.protocol();
+    require(port, capability)?;
     writeln!(port, "{command} {index:02x}{frame_offset:08x}{frames:04x}")?;
     port.flush()?;
     let mut pcm = vec![0; frames as usize * 2];
@@ -147,8 +218,8 @@ pub fn upload_pcm(
             "invalid upload rate or PCM length",
         ));
     }
-    require(port, "BULKUPLOADCAPS", b"AKAI-BULK-UPLOAD-3")?;
-    require(port, "BULKBCAPS", b"AKAI-BULK-BINARY-1")?;
+    require(port, Capability::BulkUpload3)?;
+    require(port, Capability::BulkBinary)?;
     let frames = (pcm.len() as u32 / 2).to_le_bytes();
     for (i, window) in pcm.chunks(UPLOAD_WINDOW).enumerate() {
         let offset = i * UPLOAD_WINDOW;

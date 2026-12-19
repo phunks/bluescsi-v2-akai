@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1110" viewBox="0 0 1200 1110" role="img" aria-labelledby="title desc">
+  <title id="title">Akai S3000 — MB89352AP SCSI prototype</title>
+  <desc id="desc">Verified controller and IDC50 signal assignments, local termination, unverified S3000 connector mapping, and an 18 by 24 hole carrier layout.</desc>
+  <defs>
+    <pattern id="holes" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="10" cy="10" r="2.7" fill="#dfbd6a" stroke="#12293a"/>
+    </pattern>
+    <style>
+      text { font: 16px system-ui, sans-serif; fill: #e5eef8; }
+      .title { font-size: 32px; font-weight: 700; }
+      .heading { font-size: 21px; font-weight: 700; }
+      .small { font-size: 14px; }
+      .muted { fill: #adbed0; }
+      .warn { fill: #ffd18b; }
+      .cyan { fill: #8de8f0; }
+      .pin { font: 15px ui-monospace, monospace; text-anchor: middle; }
+      .panel { fill: #132237; stroke: #344c65; }
+      .wire { fill: none; stroke: #8de8f0; stroke-width: 1.7; stroke-linejoin: round; }
+      .dash { stroke: #ffd18b; stroke-dasharray: 5 4; }
+      .ground { fill: none; stroke: #b5c7d9; stroke-width: 1.5; }
+    </style>
+  </defs>
+  <rect width="1200" height="1110" rx="18" fill="#0b1524"/>
+  <text class="title" x="32" y="50">Akai S3000 / MB89352AP SCSI prototype</text>
+  <text class="small muted" x="34" y="76">IB-301S-compatible design study · original S3000 (non-XL) · not a factory schematic</text>
+
+  <rect class="panel" x="24" y="100" width="390" height="555" rx="12"/>
+  <text class="heading" x="43" y="135">S3000 host connector</text>
+  <text class="small warn" x="43" y="158">Photo-derived candidates — do not wire yet</text>
+  <text class="small muted" x="47" y="190">Photo column*</text>
+  <text class="small muted" x="180" y="190">Signal</text>
+  <text class="small muted" x="315" y="190">U1 pin</text>
+  <g class="pin">
+    <text x="83" y="218">17</text><text x="83" y="245">18</text><text x="83" y="272">19</text><text x="83" y="299">20</text><text x="83" y="326">21</text><text x="83" y="353">25</text>
+    <text x="204" y="218">A2</text><text x="204" y="245">A1</text><text x="204" y="272">A0</text><text x="204" y="299">/CS</text><text x="204" y="326">CLK</text><text x="204" y="353">/RST</text>
+    <text x="344" y="218">5</text><text x="344" y="245">4</text><text x="344" y="272">3</text><text x="344" y="299">2</text><text x="344" y="326">47</text><text x="344" y="353">1</text>
+  </g>
+  <path class="wire dash" d="M106 213H164 M243 213H314 M106 240H164 M243 240H314 M106 267H164 M243 267H314 M106 294H164 M243 294H314 M106 321H164 M243 321H314 M106 348H164 M243 348H314"/>
+  <text class="small muted" x="43" y="384">
+    <tspan x="43">* Component side up, white connector toward you:</tspan>
+    <tspan x="43" dy="20">count from left along the row nearer the card center.</tspan>
+    <tspan x="43" dy="20">Not the official pin numbers or host mating view.</tspan>
+  </text>
+  <text class="warn" x="43" y="464">Host wiring still to be verified</text>
+  <text class="small" x="43" y="489">
+    <tspan x="43">+5 V / GND; A3 (6); /RD (43); /WR (44)</tspan>
+    <tspan x="43" dy="22">D0–D7 (21,22,23,25,26,27,28,29); INTR (30)</tspan>
+    <tspan x="43" dy="22">DMA: DREQ (45), /DACK (46)</tspan>
+    <tspan x="43" dy="22">MPU parity: DPO (19), DP (20)</tspan>
+    <tspan class="muted" x="43" dy="30">Check ~8 MHz at CLK before connecting U1.</tspan>
+    <tspan class="muted" x="43" dy="21">Host /RST (1) is not SCSI /RST (31).</tspan>
+  </text>
+
+  <rect class="panel" x="430" y="100" width="746" height="555" rx="12"/>
+  <text class="heading" x="450" y="135">SCSI bus · directly wired · active low</text>
+  <text class="small muted" x="450" y="158">U1 = MB89352AP DIP-48 · J2 = keyed 2×25 IDC · pin numbers, not physical layout</text>
+  <text class="small cyan" x="454" y="191">U1 pin</text><text class="small cyan" x="716" y="191">J2 pin</text>
+  <text class="small cyan" x="808" y="191">U1 pin</text><text class="small cyan" x="1070" y="191">J2 pin</text>
+  <g id="scsi-lines">
+    <g class="wire">
+      <path d="M505 215H571 M663 215H710 M505 244H571 M663 244H710 M505 273H571 M663 273H710 M505 302H571 M663 302H710 M505 331H571 M663 331H710 M505 360H571 M663 360H710 M505 389H571 M663 389H710 M505 418H571 M663 418H710 M505 447H571 M663 447H710"/>
+      <path d="M859 215H925 M1017 215H1064 M859 244H925 M1017 244H1064 M859 273H925 M1017 273H1064 M859 302H925 M1017 302H1064 M859 331H925 M1017 331H1064 M859 360H925 M1017 360H1064 M859 389H925 M1017 389H1064 M859 418H925 M1017 418H1064 M859 447H925 M1017 447H1064"/>
+    </g>
+    <g class="pin">
+      <text x="477" y="220">17</text><text x="617" y="220">/DB0</text><text x="738" y="220">2</text>
+      <text x="477" y="249">15</text><text x="617" y="249">/DB1</text><text x="738" y="249">4</text>
+      <text x="477" y="278">14</text><text x="617" y="278">/DB2</text><text x="738" y="278">6</text>
+      <text x="477" y="307">13</text><text x="617" y="307">/DB3</text><text x="738" y="307">8</text>
+      <text x="477" y="336">11</text><text x="617" y="336">/DB4</text><text x="738" y="336">10</text>
+      <text x="477" y="365">10</text><text x="617" y="365">/DB5</text><text x="738" y="365">12</text>
+      <text x="477" y="394">8</text><text x="617" y="394">/DB6</text><text x="738" y="394">14</text>
+      <text x="477" y="423">7</text><text x="617" y="423">/DB7</text><text x="738" y="423">16</text>
+      <text x="477" y="452">18</text><text x="617" y="452">/DBP</text><text x="738" y="452">18</text>
+      <text x="831" y="220">42</text><text x="971" y="220">/ATN</text><text x="1092" y="220">32</text>
+      <text x="831" y="249">32</text><text x="971" y="249">/BSY</text><text x="1092" y="249">36</text>
+      <text x="831" y="278">41</text><text x="971" y="278">/ACK</text><text x="1092" y="278">38</text>
+      <text x="831" y="307">31</text><text x="971" y="307">/RST</text><text x="1092" y="307">40</text>
+      <text x="831" y="336">38</text><text x="971" y="336">/MSG</text><text x="1092" y="336">42</text>
+      <text x="831" y="365">34</text><text x="971" y="365">/SEL</text><text x="1092" y="365">44</text>
+      <text x="831" y="394">36</text><text x="971" y="394">/C/D</text><text x="1092" y="394">46</text>
+      <text x="831" y="423">39</text><text x="971" y="423">/REQ</text><text x="1092" y="423">48</text>
+      <text x="831" y="452">35</text><text x="971" y="452">/I/O</text><text x="1092" y="452">50</text>
+    </g>
+  </g>
+  <text class="small" x="450" y="489">J2 GND: odd pins except 25. Leave 20, 22, 24, 25, 28, 30 and 34 open.</text>
+  <text class="small warn" x="450" y="514">J2 pin 26 = TERMPWR. Leave disconnected on this adapter for the first test.</text>
+  <text class="small muted" x="450" y="539">Power BlueSCSI separately using its supported input and verify its termination is active.</text>
+  <path class="wire" d="M543 580H570 l6 -6 9 12 9 -12 9 12 9 -12 9 12 6 -6 H690 H724 l6 -6 9 12 9 -12 9 12 9 -12 9 12 6 -6 H845 M690 580V603"/>
+  <circle cx="690" cy="580" r="4" fill="#8de8f0"/>
+  <text class="small" x="450" y="585">Local +5 V</text><text class="small" x="580" y="565">220 Ω</text><text class="small" x="731" y="565">330 Ω</text>
+  <text class="small" x="855" y="585">GND</text><text class="small" x="707" y="617">Tap to the U1 ↔ J2 signal. Repeat ×18 at the adapter end.</text>
+  <text class="small muted" x="450" y="640">Local terminator +5 V is not connected to J2 pin 26. Check supply capacity before powering it.</text>
+
+  <rect class="panel" x="24" y="673" width="540" height="395" rx="12"/>
+  <text class="heading" x="43" y="706">18 × 24 carrier · top view</text>
+  <text class="small muted" x="43" y="728">2.54 mm grid · socket spans all 24 columns</text>
+  <g transform="translate(54 749) scale(0.94 0.74)">
+    <rect width="480" height="360" fill="#255459" stroke="#60858c" stroke-width="2"/>
+    <rect width="480" height="360" fill="url(#holes)"/>
+    <path d="M1 102H479V238H1V185A15 15 0 0 0 1 155Z" fill="#162538" fill-opacity="0.77" stroke="#8de8f0" stroke-width="2"/>
+    <path d="M10 110H470M10 230H470" fill="none" stroke="#fad07b" stroke-width="7" stroke-linecap="round" stroke-dasharray="0.15 19.85"/>
+    <circle cx="10" cy="230" r="7" fill="#ffd18b"/><circle cx="10" cy="110" r="6" fill="#8de8f0"/>
+  </g>
+  <text class="small cyan" x="77" y="848">48</text><text class="small cyan" x="472" y="848">25</text>
+  <text class="small warn" x="77" y="910">1</text><text class="small cyan" x="472" y="910">24</text>
+  <text x="179" y="880">DIP-48 · 600 mil row spacing</text>
+  <text class="small muted" x="147" y="789">Space for short power/GND leads and headers</text>
+  <text class="small muted" x="122" y="991">IDC50 needs 25 holes in a row: use a separate board.</text>
+  <text class="small warn" x="43" y="1041">Placement only · not a solder-side wiring view</text>
+
+  <rect class="panel" x="580" y="673" width="596" height="395" rx="12"/>
+  <text class="heading" x="600" y="706">U1 power and bypass</text>
+  <text class="small cyan" x="600" y="751">Verified regulated +5 V</text>
+  <path class="wire" d="M777 746H1080 M825 746V784 M930 746V784 M814 784H836 M814 795H836 M919 784H941 M919 795H941 M825 795V830 M930 795V830"/>
+  <circle cx="825" cy="746" r="4" fill="#8de8f0"/><circle cx="930" cy="746" r="4" fill="#8de8f0"/>
+  <text class="small" x="1088" y="751">48 VCC</text>
+  <text class="small" x="758" y="787">100 nF</text><text class="small" x="851" y="787">22 µF</text><text class="small cyan" x="945" y="782">+</text>
+  <path class="ground" d="M765 830H1080 M1015 830V844 M1004 844H1026 M1008 849H1022 M1012 854H1018"/>
+  <circle cx="825" cy="830" r="3.5" fill="#b5c7d9"/><circle cx="930" cy="830" r="3.5" fill="#b5c7d9"/><circle cx="1015" cy="830" r="3.5" fill="#b5c7d9"/>
+  <text class="small" x="600" y="835">Common GND / J2 GND</text>
+  <text class="small" x="1088" y="835">24 VSS</text><text class="small" x="1088" y="855">9/16/33/40</text>
+  <path class="ground" d="M1069 830V850H1080"/>
+  <text class="small muted" x="600" y="880">100 nF close to U1. Pins 12 and 37: NC.</text>
+  <text class="heading" x="600" y="920">Bring-up order</text>
+  <text class="small" x="600" y="949">
+    <tspan x="600">1. Verify connector orientation, power, GND and CLK.</tspan>
+    <tspan x="600" dy="23">2. Verify host register access before attaching J2.</tspan>
+    <tspan x="600" dy="23">3. Short IDC cable, one target, termination at both ends.</tspan>
+  </text>
+  <text class="small warn" x="600" y="1041">Do not plug in this prototype until the host pinout is verified.</text>
+  <text class="small muted" x="25" y="1094">References: Fujitsu MB89352 data sheet, DIP pin assignment · BlueSCSI v2 Desktop 50 Pin, SCSI_And_Power · IB-301S board photographs</text>
+</svg>

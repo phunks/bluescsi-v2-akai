@@ -16,7 +16,14 @@ Pass the editor's existing raw CDC connection (`Read + Write`) to the library.
 Use a worker thread for blocking I/O and keep the port exclusively borrowed
 while transferring. Configure read/write timeouts on the connection (the
 Python reference allows up to 35 seconds for bulk replies). Partial reads and
-writes are handled by the library; it does not own or configure the device.
+writes are handled by the client. On macOS the optional `macos-transport`
+feature provides device discovery and an exclusive, raw `RawPort` with DTR
+handling. The caller still owns polling, timeouts, and cancellation scheduling.
+
+`Capability` maps exact versioned replies to their CDC probes; unknown tokens
+are not treated as support. `FirmwareVersion::parse` reads the FWVER envelope
+and reports known MODEPAGE incompatibility without guessing support for other
+builds.
 
 For PCM reads in AKAI CDC mode, use `probe_timed_pcm` once on the open port,
 then `read_timed_pcm_window` for each window of up to 8,192 frames. It
@@ -32,14 +39,21 @@ over AKAI CDC and send only PCM over SCP1. Use
 that starts in AKAI text mode (Hybrid firmware, target ID 6). Do not send
 `SCP1BEGIN`: `SCP1WRITE` itself switches to binary and the final successful
 PCM reply switches back to text on the same connection. The API checks
-`SCP1WRITECAPS` and `BPSRTCAPS`, verifies the header and all PCM bytes, and
-returns the firmware's PCM SCSI timings. Cancellation is only supported
+`SCP1WRITECAPS` and `BPSRTCAPS`, verifies the header (including full-range,
+non-looping playback) and all PCM bytes, and returns the firmware's PCM SCSI
+timings. Cancellation is only supported
 before `SCP1WRITE`. Close the port after a failure and inspect sampler RAM
 before trying again. See the
 [CDC protocol reference](../../docs/cdc-protocol.md#split-control-pcm-upload-scp1write)
 and the Python CLI's `--hybrid upload … --split-control --roundtrip-timing` path. The crate's
 direct SCP1 upload APIs (`prepare_append`, `append_prepared`, `append_sample`,
 and `append_stereo_channel`) are deprecated and retained for compatibility.
+
+For legacy SDS and Bulk text uploads, `UploadSession` tracks command boundaries
+and possible RAM changes. Call `begin_command` before sending and `after_reply`
+only after receiving a complete reply. `cancel` sends and checks the handshake
+only while an upload is open; `DONE` closes it before verification. An
+in-flight BPCM or final readback must finish before its result can be discarded.
 
 `prepare_split_mono_append` permits resident native stereo samples and checks
 their headers and the existing list before and after each append. The
@@ -71,7 +85,8 @@ Use `AkaiTextClient` for sample metadata, and `Scp1Client::connect_hybrid`
 for an idle connection that will run SCP1 PCM operations. Finish Bulk mode,
 then drop DTR, close and reopen the port to use AKAI commands again. Do not
 run the two protocols concurrently or send text during SCP1. The crate
-borrows the port and does not manage DTR. Use `Scp1Client::connect` when the
+borrows the port and does not manage DTR. After closing a Hybrid port, keep
+exclusive ownership through `HYBRID_TEARDOWN` before opening it again. Use `Scp1Client::connect` when the
 firmware already starts the connection in SCP1 mode. Both connection methods
 are supported; `connect_hybrid` only switches the connection to SCP1.
 Older UF2s use `InitiatorAkaiSerial` for the AKAI text-mode setting.
@@ -79,6 +94,28 @@ Older UF2s use `InitiatorAkaiSerial` for the AKAI text-mode setting.
 ## Read-only sample metadata
 
 Both `AkaiTextClient` and `Scp1Client` expose the same sample types and operations:
+
+Use `scan_inventory(&mut client)` with either `AkaiCatalog` implementation to
+read memory, sample headers, stereo display candidates, and a possible append
+slot. It rechecks LIST for changes in names or order, and groups samples from
+the headers it already read. It does not guarantee a same-name sample's header
+stayed unchanged. Use `SampleInfo::header()` for a typed view of playback bounds,
+loops and stereo fields. Playback bounds use a half-open range.
+
+`Scp1Client::select_sample_for_play` and `select_cdc_sample_for_play` verify the
+expected name and header, then read one frame to select the sample for PLAY.
+They return the frame offset and PCM value for cache probes. SCP1 also offers
+`exit_single_rnum`, `xl_effects_snapshot`, `open_xl_effects` and
+`refresh_xl_single_effects`. Use `midi_session` for
+remaining raw SysEx batches. The session owns MIDI mode, checks the queue before
+sending, and stops sending after a framing or I/O failure. The shared `sysex`
+and `scsi_midi` codecs can also be used by legacy adapters.
+
+For XL Trim and Loop edits, `MidiSession::edit_sample` and `edit_cdc_sample`
+share the protected-field checks, ACK validation and readback rules. Supply a
+fresh preflight header and the proposed header built using `SampleHeader`.
+SCP1 compares the live header again before writing. The caller handles stereo
+partner resolution and verification of the pair as a whole.
 
 - `list_samples()` returns zero-based slots and display names only; it does
   not fetch any headers or PCM.
@@ -93,6 +130,104 @@ Both `AkaiTextClient` and `Scp1Client` expose the same sample types and operatio
   root note and sample rate (when present). `Ok(None)` means the sampler
   returned the exact no-header response, not that the operation failed.
 - `sample_memory()` returns available sample RAM bytes and header blocks.
+
+## Front-panel mode and Single Program
+
+`AkaiTextClient::panel_mode()` (requires CDC `MODE` support) and
+`Scp1Client::panel_mode()` read the current panel state without changing it.
+They return `PanelMode` with the XL mode mapping:
+
+| Register | Mode | Switchable via SCP1 display-only API |
+| --- | --- | --- |
+| 0–3 | `Single`, `SingleEdit`, `Multi`, `MultiEdit` | Yes |
+| 4–5 | `Sample`, `SampleEdit` | No |
+| 6–7 | `Effects`, `EffectsEdit` | No |
+| 8–10 | `Global`, `Save`, `Load` | No |
+
+`Other(raw)` preserves unrecognized values. Read errors are returned as errors.
+Effects modes were not checked on the test unit because it has no EB16 board.
+Both clients also expose `panel_state()`. Text mode reads `word[15]` in plain
+Single or Multi using firmware `MODEPAGE`; SCP1 uses `RMISCDATA` and also reads
+the page word in Single Edit and Multi Edit. `PanelState` preserves the raw
+`page_word`; known Edit pages include MAIN, KGRP, SPAN and FILT. Unmapped pages
+keep their raw values, and Edit pages never count as a mode-switch base.
+Use `state.page()` for a typed page such as `Some(PanelPage::Multi(MultiPage::Out))`
+and `state.page_name()` for its label. `page()` returns `None` for unknown or
+unread pages and does not perform any I/O. This is a readback API, not a page
+switch or a check of playback routing.
+Malformed or mode-inconsistent replies return an error.
+See the [page mapping](../../docs/cdc-protocol.md#read-only-commands).
+`is_mode_switch_base()` identifies the landing page, not whether the sampler is idle.
+
+Use `Scp1Client::connect_hybrid_metadata` on a fresh Hybrid port if you
+want SCP1 metadata without probing for PCM streaming support.
+
+`Scp1Client::set_panel_mode(mode)` sends a Single or Multi key press and release
+via SysEx `0x20`, then verifies the base page and playback mode. Use it only on
+an XL confirmed to run OS 1.52; the client does not detect the OS version.
+It accepts a known plain Single or Multi source page, with no requirement to
+press a physical key first. It sends the key even when the display already
+matches, because display readback does not expose the internal playback request.
+The key command has no SysEx ACK. After an error, check the sampler and
+reconnect before retrying: the mode may have changed or release may be unconfirmed.
+The mode key does not write Single Program or Multi Part assignments.
+There is no display-only mode setter. `AkaiTextClient` only reads panel state.
+Keep the sampler idle and do not operate the panel concurrently.
+
+`Scp1Client::select_panel_page(PanelPage)` uses the same key transport for
+navigation within plain Single/Multi. It checks the current page, verifies
+each Fn landing and playback, and never writes the page word. RNUM EXIT uses
+the actual return page, not an assumed base page. Edit and other modes are not
+supported by this navigation API.
+
+The old display-only setters were removed. Do not replace them with `MODESET`
+or raw writes to Misc bytes 75/91 or word 15: those writes are not equivalent
+to a panel key. This does not retire the separate Single Program-number API.
+
+```rust
+use bluescsi_akai_client::{PanelMode, Scp1Client};
+use std::io::{self, Read, Write};
+
+fn switch_to_multi(port: &mut (impl Read + Write)) -> io::Result<PanelMode> {
+    let mut sampler = Scp1Client::connect_hybrid_metadata(port, 6)?;
+    sampler.set_panel_mode(PanelMode::Multi)
+}
+```
+
+For Single program selection, use `Scp1Client::single_program_number()` to
+read Misc byte 55, or `Scp1Client::set_single_program_number(number)` to
+change it. The panel must be in Single or Single + Edit, and the actual
+playback mode (XL Misc byte 75) must be Single before and after the selection,
+even if the selected number is unchanged. The method writes at most once and
+verifies the selected number; it does not switch playback modes. This is a
+zero-based MIDI number (0–127), not a `PLIST` index; the panel displays 1–128. All Programs
+sharing the number become active, and a number without a Program is allowed.
+No Program header or Multi Part is changed. Keep the sampler idle and do not
+operate its panel concurrently. Read the selection again after an error before
+retrying. The byte 55 mapping comes from S3000XL measurements in `s3ked`;
+do not assume it applies to other models.
+
+```rust
+use bluescsi_akai_client::Scp1Client;
+use std::io::{self, Read, Write};
+
+fn select_single(port: &mut (impl Read + Write), number: u8) -> io::Result<u8> {
+    let mut sampler = Scp1Client::connect_hybrid_metadata(port, 6)?;
+    sampler.set_single_program_number(number)
+}
+```
+
+The port must already be open with finite I/O timeouts. SCP1 still uses USB
+CDC, but the crate handles the handshake, binary framing, SCSI and SysEx.
+Drop DTR and close the port before reopening it in text mode.
+
+To read the Program only when the panel is in the Single family, use
+`let mode = sampler.panel_mode()?;` then `sampler.read_single_program(mode)?`
+on an `AkaiTextClient`. This reads `GDAT` (`SELPNM`), then matches the MIDI
+Program number against `PLIST`/`PDAT` to return its name and volatile list
+index. `GDAT` alone still reports the retained Single selection in Multi mode.
+Confirmed non-Single modes produce `Ok(None)` without Program queries;
+`PanelMode::Unknown` and failed or ambiguous lookups return `Err`.
 
 ```rust
 use bluescsi_akai_client::{AkaiTextClient, SampleInfo};
@@ -173,8 +308,11 @@ fn append_sample(port: &mut (impl Read + Write), pcm: &[u8]) -> io::Result<u8> {
 concurrent front-panel edits). It checks the inventory, the vacant append
 slot, and available capacity before writing. Compatible firmware uses PIO
 streaming for large DATA OUT commands; otherwise writes use 4 KiB commands.
-The returned slot is verified by header and full PCM readback. If a write
-fails, close/reconnect and inspect sampler RAM; a partial sample may remain.
+The returned slot is the sample's actual index in the updated LIST, which can
+differ from the write selector. The client verifies the header (including
+full-range, non-looping playback) and full PCM at that index, then checks that
+LIST is unchanged. If a write fails, close/reconnect and inspect sampler RAM;
+a partial sample may remain.
 The client never overwrites intentionally, retries, deletes, or rolls back.
 
 ### Preflight and verified mono append
@@ -185,7 +323,8 @@ reserve RAM. The returned `PreparedAppend` supplies the candidate `slot()`,
 selection. The application decides whether to offer trimming. When the caller
 provides PCM to `append_prepared()`, the client checks the same inventory,
 vacancy, name uniqueness and current capacity before writing. On success it
-returns the slot and decoded verified header after full PCM and list readback.
+returns the actual LIST index and decoded verified header after full PCM and
+list readback.
 
 The progress callback reports before the first write, after each acknowledged
 PCM block, and at the start of verification. Return `ControlFlow::Break(())` to

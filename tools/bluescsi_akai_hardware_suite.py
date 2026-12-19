@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import termios
+import time
 import wave
 
 import bluescsi_akai_global as global_settings
@@ -18,10 +19,11 @@ import bluescsi_akai_roundtrip as roundtrip
 from bluescsi_akai_sample_edit import rename_sample
 from bluescsi_akai_stereo_pointers import operate as stereo_pointers
 from bluescsi_akai_stereo_upload import load_stereo, stereo_names, upload_stereo
+from bluescsi_akai_xl152_mode_probe import SETTLE_SECONDS, hybrid_probe
 
 
-MODELS = ("S2000", "S3000XL", "CD3000XL")
 FIXTURES = Path(__file__).resolve().parents[1] / "tests"
+S3200XL_AUTO_MULTI_VERSIONS = ("1.50", "2.00")
 ERRORS = (OSError, ValueError, EOFError, termios.error, wave.Error, KeyboardInterrupt)
 OUTSIDE_SCOPE = ("physical audio and MIDI input", "optional Program/Multi-header FX and individual outputs",
                  "Sample deletion, RAM exhaustion, and interrupted transfers", "standalone Keygroup deletion")
@@ -155,7 +157,7 @@ def confirm_multi_mode(model):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port", help="BlueSCSI USB CDC serial port")
-    parser.add_argument("--model", choices=MODELS, required=True)
+    parser.add_argument("--model", choices=roundtrip.MODELS, required=True)
     parser.add_argument("--os-version", help="Override the OS version recorded from STAT")
     parser.add_argument("--multi-part", type=int, choices=range(1, 17),
                         help="Disposable Part for both tests (default: auto-select for assignment, Part 1 for pitch)")
@@ -163,7 +165,9 @@ def main(argv=None):
     parser.add_argument("--prefix", default="BS RT", help="Akai name prefix, at most 7 characters")
     parser.add_argument("--multi-routing", action="store_true", help="Also test Part individual output readback")
     parser.add_argument("--multi-fx", action="store_true", help="Also test Part FX bus/send readback")
-    parser.add_argument("--apply", action="store_true", help="Permit real writes after interactive Multi mode confirmation")
+    parser.add_argument("--manual-multi", action="store_true", help="Use the front panel and confirm Multi interactively")
+    parser.add_argument("--apply", action="store_true",
+                        help="Permit RAM writes and automatic Multi on S3200XL OS 1.50 or 2.00")
     args = parser.parse_args(argv)
     try:
         encode_name(args.prefix)
@@ -174,7 +178,8 @@ def main(argv=None):
     except ValueError as exc:
         parser.error(str(exc))
 
-    if args.apply and not confirm_multi_mode(args.model):
+    auto_multi = args.apply and args.model == "S3200XL" and not args.manual_multi
+    if args.apply and not auto_multi and not confirm_multi_mode(args.model):
         print("Cancelled before connecting to the sampler; nothing written.", file=sys.stderr)
         return 1
     try:
@@ -188,10 +193,22 @@ def main(argv=None):
                 os.fsync(report.fileno())
 
             try:
+                if auto_multi:
+                    with serial_port(args.port) as fd:
+                        status = report_os_version(fd)
+                        record("start", **{**vars(args), **status})
+                        if (status["os_version"] not in S3200XL_AUTO_MULTI_VERSIONS
+                                or status["os_version_source"] != "STAT"):
+                            raise ValueError("Automatic Multi requires S3200XL OS 1.50 or 2.00 from STAT; use --manual-multi")
+                        state = hybrid_probe(fd, "multi", ensure=True)
+                    # Drop DTR and close before opening a fresh AKAI text session.
+                    time.sleep(SETTLE_SECONDS)
+                    record("multi-mode-confirmed", source="panel-readback", **state)
                 with serial_port(args.port) as fd:
-                    record("start", **{**vars(args), **report_os_version(fd, args.os_version)})
-                    if args.apply:
-                        record("multi-mode-confirmed", source="operator")
+                    if not auto_multi:
+                        record("start", **{**vars(args), **report_os_version(fd, args.os_version)})
+                        if args.apply:
+                            record("multi-mode-confirmed", source="operator")
                     stages = hardware_stages(fd, args, directory, record)
                     passed = run_stages(stages, record, apply=args.apply)
             except ERRORS as exc:

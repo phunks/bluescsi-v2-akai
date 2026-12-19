@@ -26,6 +26,7 @@ import bluescsi_akai_multi as multi
 from bluescsi_akai_program import (decode_header, exchange, header_bytes, parse_keygroup,
                                    parse_program, parse_program_list, payload)
 from bluescsi_akai_program_ops import operate as program_operation
+MODELS = ("S2000", "S3000XL", "S3200XL", "CD3000XL")
 WORK_NAME = "VST WORK"
 CAPS = {
     "READCAPS": b"AKAI-PROGRAM-1", "INFOCAPS": b"AKAI-INFO-1",
@@ -284,6 +285,46 @@ def require_sample_fixture(original, info):
                          "with full playback range and inactive loop 1 (AT=0, length 0 or 1, Dwell=0)")
 
 
+def xl_loop_coefficients(length, previous):
+    """Compute the two little-endian words stored by the XL loop-length routine.
+
+    length is the raw unsigned 48-bit 32.16 value. The ROM clears the low
+    word first, leaving the high word alone if it never stores a pair.
+    """
+    scaled = length >> 4
+    # The ROM scans downward from 0x7fff; larger divisors give quotient zero.
+    best = 0xffff
+    result = b"\0\0" + previous[2:4]
+    if scaled > 0x3fff0001:
+        return result
+    for divisor in range(min(scaled, 0x7fff), 0, -1):
+        quotient, remainder = divmod(scaled, divisor)
+        if quotient > 0xffff:
+            raise ValueError("XL loop coefficient quotient exceeds a 16-bit word")
+        if remainder < best:
+            best = remainder
+            result = divisor.to_bytes(2, "little") + quotient.to_bytes(2, "little")
+            if remainder == 0 or quotient >= divisor:
+                break
+    return result
+
+
+def loop_edit_expected(target, actual):
+    """Accept unchanged or ROM-derived coefficients, never arbitrary words."""
+    if len(target) != 192 or len(actual) != len(target):
+        return target
+    expected = bytearray(target)
+    for loop in range(38, 86, 12):
+        derived = loop + 48
+        old = target[derived:derived + 4]
+        if (actual[derived:derived + 4] == old or target[loop + 10:loop + 12] == b"\0\0"
+                or target[derived + 10:derived + 12] != b"\0\0"):
+            continue
+        length = int.from_bytes(target[loop + 4:loop + 10], "little")
+        expected[derived:derived + 4] = xl_loop_coefficients(length, old)
+    return bytes(expected)
+
+
 def sample_roundtrip(fd, caps, name, model, record, expected_pcm=None):
     require_caps(caps, "INFOCAPS", "TRIMCAPS", "LOOPCAPS", "CLEARCAPS", "PCMCAPS")
     names, index, original, info = sample_snapshot(fd, name)
@@ -329,11 +370,8 @@ def sample_roundtrip(fd, caps, name, model, record, expected_pcm=None):
             # but only when the rest of the inactive loop slot also matches.
             if cleared and original[38:50] == EMPTY_LOOP and actual[38:50] in (EMPTY_LOOP, CLEAR_LOOP):
                 expected = expected[:38] + actual[38:50] + expected[50:]
-            # S3000XL OS 1.52 and S2000 OS 1.02 returned a new AT for
-            # unused loop 5 after SSET, not evidence for other commands.
-            allows_unused_at = model == "CD3000XL" or (model in ("S2000", "S3000XL") and op == "SSET")
-            if allows_unused_at and target[96:98] == actual[96:98] == b"\0\0":
-                expected = expected[:86] + actual[86:90] + expected[90:]
+            if op == "SSET":
+                expected = loop_edit_expected(expected, actual)
             check_exact(expected, actual)
             if target[86:90] != actual[86:90]:
                 record("unused-loop-at-normalized", command=op, offset=86,
@@ -1232,10 +1270,7 @@ def xset_expected(before, target, actual):
         return target
     expected = bytearray(target)
     expected[16:19] = actual[16:19]
-    for slot in range(86, 134, 12):
-        if target[slot+10:slot+12] == actual[slot+10:slot+12] == b"\0\0":
-            expected[slot:slot+4] = actual[slot:slot+4]
-    return bytes(expected)
+    return loop_edit_expected(bytes(expected), actual)
 
 
 def xset_suite(fd, caps, name, record, *, apply, snapshot=None):
@@ -1437,7 +1472,7 @@ def run(fd, args, record, expected_pcm):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port", help="BlueSCSI CDC device (e.g. /dev/cu.usbmodem1234561)")
-    parser.add_argument("--model", required=True, choices=("S2000", "S3000XL", "CD3000XL"))
+    parser.add_argument("--model", required=True, choices=MODELS)
     parser.add_argument("--os-version", help="Override the OS version recorded from STAT")
     parser.add_argument("--report", type=Path, help="New JSON Lines report; defaults to /tmp for multi-assignment only")
     modes = parser.add_subparsers(dest="mode", required=True)

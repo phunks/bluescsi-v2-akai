@@ -747,54 +747,47 @@ class RoundTripTest(unittest.TestCase):
         self.assertEqual(changes[0], original[:142] + b"\x9c\xff" + original[144:])
         self.assertEqual(changes[1], original)
 
-    def test_sample_allows_only_the_documented_cd3000xl_normalization(self):
+    def test_trim_rejects_unexpected_inactive_loop_change_on_all_models(self):
         self.sampler.normalize = True
+        original = self.sampler.sample[:]
         with patch.object(rt, "write_line"), patch.object(rt, "read_line", return_value=b"ERR invalid-trim-header"):
-            rt.sample_roundtrip(1, rt.CAPS, "ROUNDTRIP", "CD3000XL", self.record)
-        self.assertEqual(self.sampler.sample[86], 9)
-        with self.assertRaisesRegex(ValueError, "Unexpected header bytes"):
-            self.sampler.sample[86] = 0
-            rt.sample_roundtrip(1, rt.CAPS, "ROUNDTRIP", "S3000XL", self.record)
+            for model in rt.MODELS:
+                with self.subTest(model=model), self.assertRaisesRegex(ValueError, "TSET not verified"):
+                    self.sampler.sample = original[:]
+                    rt.sample_roundtrip(1, rt.CAPS, "ROUNDTRIP", model, self.record)
 
-    def test_s3000xl_sset_accepts_observed_unused_at_but_not_active_loop_or_dwell_change(self):
-        self.sampler.sset_unused_at = bytes.fromhex("64580004")
-        with patch.object(rt, "write_line"), patch.object(rt, "read_line", return_value=b"ERR invalid-trim-header"):
-            rt.sample_roundtrip(1, rt.CAPS, "ROUNDTRIP", "S3000XL", self.record)
-            self.record.assert_any_call("unused-loop-at-normalized", command="SSET", offset=86,
-                                             requested_hex="00000000", actual_hex="64580004")
-            for offset in (44, 96):
-                with self.subTest(offset=offset):
-                    self.sampler.sample[86:90] = bytes(4)
-                    self.sampler.sset_other_offset = offset
-                    with self.assertRaisesRegex(ValueError, "SSET not verified"):
-                        rt.sample_roundtrip(1, rt.CAPS, "ROUNDTRIP", "S3000XL", self.record)
-                    self.sampler.sample[16], self.sampler.sample[19] = 0, 2
-                    self.sampler.sample[38:50] = rt.CLEAR_LOOP
-                    self.sampler.sample[96:98] = bytes(2)
-                    self.sampler.sample[:] = rt.trim(self.sampler.sample, 0, 800)
-
-    def test_s2000_sset_accepts_only_the_inactive_loop5_at_change(self):
+    def test_sset_accepts_unchanged_or_calculated_loop5_words_on_all_models(self):
+        self.sampler.sample[26:30] = (3003).to_bytes(4, "little")
+        self.sampler.sample[34:38] = (3002).to_bytes(4, "little")
         original = self.sampler.sample[:]
         self.sampler.sset_unused_at = bytes.fromhex("007d6000")
+        record = Mock()
+
+        def next_at(event, **fields):
+            if event == "unused-loop-at-normalized":
+                self.sampler.sset_unused_at = bytes.fromhex("e05d8000")
+
+        record.side_effect = next_at
         with patch.object(rt, "write_line"), patch.object(rt, "read_line", return_value=b"ERR invalid-trim-header"):
-            rt.sample_roundtrip(1, rt.CAPS, "ROUNDTRIP", "S2000", self.record)
-            self.record.assert_any_call("unused-loop-at-normalized", command="SSET", offset=86,
-                                             requested_hex="00000000", actual_hex="007d6000")
-            self.assertEqual(self.record.call_args.args, ("sample-pass",))
-            self.assertEqual(self.record.call_args.kwargs["restored_diff_offsets"], [87, 88])
-            for offset in (44, 90, 92, 96):  # Active length, unused fraction, length, Dwell.
+            for model in rt.MODELS:
+                for recalc in (False, True):
+                    with self.subTest(model=model, recalc=recalc):
+                        self.sampler.sample = original[:]
+                        self.sampler.sset_unused_at = bytes.fromhex("007d6000") if recalc else None
+                        record.reset_mock()
+                        rt.sample_roundtrip(1, rt.CAPS, "ROUNDTRIP", model, record)
+                        if recalc:
+                            record.assert_any_call("unused-loop-at-normalized", command="SSET", offset=86,
+                                                   requested_hex="007d6000", actual_hex="e05d8000")
+                        self.assertEqual(record.call_args.kwargs["restored_diff_offsets"],
+                                         [86, 87, 88] if recalc else [])
+            for offset in (44, 86, 87, 88, 89, 90, 92, 96):
                 with self.subTest(offset=offset):
                     self.sampler.sample = original[:]
+                    self.sampler.sset_unused_at = bytes.fromhex("007d6000")
                     self.sampler.sset_other_offset = offset
-                    self.sampler.commands.clear()
                     with self.assertRaisesRegex(ValueError, "SSET not verified"):
-                        rt.sample_roundtrip(1, rt.CAPS, "ROUNDTRIP", "S2000", self.record)
-                    self.assertEqual(sum(c.startswith(b"SSET ") for c in self.sampler.commands), 1)
-                    self.assertFalse(any(c.startswith(b"CSET ") for c in self.sampler.commands))
-            self.sampler.sample = original[:]
-            self.sampler.normalize = True
-            with self.assertRaisesRegex(ValueError, "TSET not verified"):
-                rt.sample_roundtrip(1, rt.CAPS, "ROUNDTRIP", "S2000", self.record)
+                        rt.sample_roundtrip(1, rt.CAPS, "ROUNDTRIP", "S3200XL", self.record)
 
     def test_s3000xl_capture_uses_cset_length_one_and_reports_actual_restore(self):
         self.names.return_value = ["SINE", "SQUARE", "SAWTOOTH", "PULSE", "ROUNDTRIP"]
@@ -979,13 +972,43 @@ class RoundTripTest(unittest.TestCase):
 
 
 class XsetNormalizationTest(unittest.TestCase):
-    def test_only_inactive_loop_at_is_normalized(self):
+    def test_xl_loop_coefficients_follow_rom_word_order_and_early_exit(self):
+        for length, expected in ((750 << 16, "007d6000"), (751 << 16, "e05d8000"), (5657 << 16, "64580004"),
+                                 ((2 << 16) + 32768, "00280100"), (17 << 4, "11000100"),
+                                 (0, "00005678"), ((0x3fff0002 << 4), "00005678")):
+            with self.subTest(length=length):
+                self.assertEqual(rt.xl_loop_coefficients(length, bytes.fromhex("12345678")), bytes.fromhex(expected))
+
+    def test_xset_verifies_each_active_loop_and_preserves_inactive_pairs(self):
+        before = bytes(192)
+        target = bytearray(before)
+        target[19] = 1
+        for i in range(4):
+            offset = 38 + i * 12
+            target[offset + 4:offset + 10] = (((2 + i) << 16) + 32768).to_bytes(6, "little")
+            target[offset + 10] = 1
+        actual = target[:]
+        for i, words in enumerate(("00280100", "00380100", "00480100", "00580100")):
+            offset = 86 + i * 12
+            actual[offset:offset + 4] = bytes.fromhex(words)
+        self.assertEqual(rt.xset_expected(before, target, actual), actual)
+        self.assertEqual(rt.xset_expected(before, target, target), target)
+        for offset in (86, 99, 112, 125, 132):
+            corrupt = actual[:]
+            corrupt[offset] ^= 1
+            self.assertNotEqual(rt.xset_expected(before, target, corrupt), corrupt)
+        restored = actual[:]
+        restored[19] = 3
+        restored[38:86] = bytes(48)
+        self.assertEqual(rt.xset_expected(actual, restored, restored), restored)
+
+    def test_mode_change_with_no_active_loops_does_not_accept_arbitrary_words(self):
         before = bytes(192)
         target = before[:19] + b"\x01" + before[20:]
         actual = bytearray(target)
         for slot in range(86, 134, 12):
             actual[slot+1] = 1
-        self.assertEqual(rt.xset_expected(before, target, actual), actual)
+        self.assertEqual(rt.xset_expected(before, target, actual), target)
         self.assertEqual(rt.xset_expected(target, target, actual), target)
         for offset in (38, 43, 96, 104, 136):
             corrupt = actual.copy()

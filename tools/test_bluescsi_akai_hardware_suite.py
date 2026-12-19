@@ -23,16 +23,17 @@ class HardwareSuiteTest(unittest.TestCase):
         self.assertEqual(record.call_args.kwargs["stages"], {"first": "pass", "fails": "fail", "later": "not-run"})
 
     @patch.object(hardware.roundtrip, "query")
-    def test_same_stages_and_disposable_fixtures_on_both_models(self, ping):
+    def test_same_stages_and_disposable_fixtures_on_all_models(self, ping):
         def build(model):
             args = Namespace(model=model, prefix="BS RT", apply=False, template=None,
                              multi_part=None, multi_routing=False, multi_fx=False)
             return hardware.hardware_stages(42, args, Path("/tmp"), Mock())
 
-        cd, s2000 = (build(model) for model in ("CD3000XL", "S2000"))
-        self.assertEqual([s[0] for s in cd], [s[0] for s in s2000])
+        cd = build("CD3000XL")
         self.assertEqual(len(cd), 7)
-        for model, stages in (("CD3000XL", cd), ("S2000", s2000)):
+        for model in ("CD3000XL", "S2000", "S3000XL", "S3200XL"):
+            stages = build(model)
+            self.assertEqual([s[0] for s in stages], [s[0] for s in cd])
             with patch.object(hardware.roundtrip, "provision_multi_assignment") as assign:
                 next(action for name, action, _ in stages if name == "multi-assignment")()
             self.assertEqual(assign.call_args.args[2], None)
@@ -114,13 +115,39 @@ class HardwareSuiteTest(unittest.TestCase):
                 patch.object(hardware, "serial_port", return_value=nullcontext(42)) as port, \
                 patch.object(hardware, "hardware_stages", return_value=()), \
                 patch("bluescsi_akai_info.read_info", side_effect=ValueError("STAT unavailable")) as info:
-            self.assertEqual(hardware.main(["/dev/mock", "--model", "S2000"]), 0)
+            self.assertEqual(hardware.main(["/dev/mock", "--model", "S3200XL"]), 0)
             start = json.loads((Path(directory) / "report.jsonl").read_text().splitlines()[0])
         info.assert_called_once_with(42)
+        self.assertEqual(start["model"], "S3200XL")
         self.assertIsNone(start["os_version"])
         self.assertEqual(start["os_version_error"], "STAT unavailable")
         port.assert_called_once_with("/dev/mock")
         confirm.assert_not_called()
+
+    def test_s3200xl_verifies_multi_before_opening_the_write_session(self):
+        for os_version, probe_error, supported in (("1.50", None, True), ("2.00", None, True),
+                                                   ("1.52", None, False), ("2.00", ValueError("bad state"), True)):
+            with self.subTest(os_version=os_version, probe_error=probe_error), tempfile.TemporaryDirectory() as directory, \
+                    redirect_stdout(StringIO()), redirect_stderr(StringIO()), \
+                    patch.object(hardware.tempfile, "mkdtemp", return_value=directory), \
+                    patch.object(hardware, "confirm_multi_mode") as confirm, patch.object(hardware.time, "sleep"), \
+                    patch.object(hardware, "serial_port", side_effect=[nullcontext(42), nullcontext(43)]) as port, \
+                    patch.object(hardware, "report_os_version", return_value={"os_version": os_version,
+                                                                             "os_version_source": "STAT"}), \
+                    patch.object(hardware, "hybrid_probe", return_value={"switched": True}, side_effect=probe_error) as probe, \
+                    patch.object(hardware, "hardware_stages", return_value=()) as build:
+                success = supported and probe_error is None
+                self.assertEqual(hardware.main(["/dev/mock", "--model", "S3200XL", "--apply"]), 0 if success else 1)
+                confirm.assert_not_called()
+                self.assertEqual(port.call_count, 2 if success else 1)
+                if supported:
+                    probe.assert_called_once_with(42, "multi", ensure=True)
+                else:
+                    probe.assert_not_called()
+                if success:
+                    self.assertEqual(build.call_args.args[0], 43)
+                else:
+                    build.assert_not_called()
 
     @patch.object(hardware, "require_cap")
     @patch.object(hardware.global_settings, "run")

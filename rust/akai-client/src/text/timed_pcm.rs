@@ -10,10 +10,10 @@ pub const TIMED_PCM_WINDOW_FRAMES: usize = 8192;
 /// Require BPSRT support on an idle AKAI text CDC port before reading PCM.
 /// Keep the port exclusively owned and set finite I/O timeouts.
 pub fn probe_timed_pcm(port: &mut (impl Read + Write + ?Sized)) -> io::Result<()> {
-    port.write_all(b"BPSRTCAPS\n")?;
+    writeln!(port, "{}", crate::Capability::TimedStream.probe())?;
     port.flush()?;
     let reply = super::read_line(port, 384)?;
-    if reply != b"AKAI-BULK-STREAM-TIMED-1" {
+    if reply != crate::Capability::TimedStream.reply() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             format!(

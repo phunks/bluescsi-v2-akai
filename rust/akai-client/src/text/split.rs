@@ -10,10 +10,9 @@ use std::{
     fmt::Write as _,
     io::{self, Read, Write},
     ops::ControlFlow,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-const RAM_RESERVE: u32 = 8;
 
 /// Read-only snapshot, not a reservation. Use with the same sampler.
 #[derive(Debug)]
@@ -26,10 +25,12 @@ pub struct PreparedSplitAppend {
 }
 
 impl PreparedSplitAppend {
+    /// Sample names and slots tracked by this plan, including completed batch appends.
     pub fn entries(&self) -> &[SampleListEntry] {
         &self.entries
     }
 
+    /// Maximum number of mono PCM frames allowed by the plan's capacity check.
     pub fn max_frames(&self) -> u32 {
         self.max_frames
     }
@@ -38,7 +39,13 @@ impl PreparedSplitAppend {
 /// Completed upload and firmware-side PCM SCSI timings (not USB timings).
 #[derive(Debug, PartialEq, Eq)]
 pub struct SplitAppendResult {
+    /// Verified destination slot and decoded header for the uploaded sample.
     pub sample: AppendResult,
+    /// Host elapsed time for the SCP1WRITE request and ready reply.
+    pub write_setup: Duration,
+    /// Host elapsed time sending PCM blocks and receiving their replies.
+    pub write_blocks: Duration,
+    /// Firmware-reported SCSI time spent uploading the PCM.
     pub upload_pcm: Duration,
     /// Zero when the fast API skips PCM readback.
     pub readback_pcm: Duration,
@@ -68,8 +75,8 @@ impl<P: Read + Write + ?Sized> AkaiTextClient<'_, P> {
     fn prepare_split(&mut self, standalone_mono: bool) -> io::Result<PreparedSplitAppend> {
         self.check_split_connection()?;
         let result = (|| {
-            let reply = self.command("SCP1WRITECAPS")?;
-            if reply != b"SCP1WRITE-1" {
+            let reply = self.command(crate::Capability::Scp1Write.probe())?;
+            if reply != crate::Capability::Scp1Write.reply() {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     format!(
@@ -98,7 +105,16 @@ impl<P: Read + Write + ?Sized> AkaiTextClient<'_, P> {
         pcm: &[u8],
         progress: impl FnMut(AppendProgress) -> ControlFlow<()>,
     ) -> Result<SplitAppendResult, AppendError> {
-        self.append_split(plan, name, rate, pcm, false, PcmReadback::Verify, progress)
+        self.append_split(
+            plan,
+            name,
+            rate,
+            pcm,
+            false,
+            PcmReadback::Verify,
+            false,
+            progress,
+        )
     }
 
     /// Like [`Self::append_split_prepared`], but skip the full PCM readback.
@@ -113,7 +129,73 @@ impl<P: Read + Write + ?Sized> AkaiTextClient<'_, P> {
         pcm: &[u8],
         progress: impl FnMut(AppendProgress) -> ControlFlow<()>,
     ) -> Result<SplitAppendResult, AppendError> {
-        self.append_split(plan, name, rate, pcm, false, PcmReadback::Skip, progress)
+        self.append_split(
+            plan,
+            name,
+            rate,
+            pcm,
+            false,
+            PcmReadback::Skip,
+            false,
+            progress,
+        )
+    }
+
+    /// Append one independent mono channel in an exclusive batch. Start with
+    /// `prepare_split_mono_append`, reuse the same plan on the same sampler,
+    /// and call `verify_split_batch` before using the imported channels. Each
+    /// append checks the live list, vacant slot, capacity and new header; the
+    /// resident stereo header checks are deferred to the end of the batch.
+    /// A later upload can shift a previously returned slot. After verification,
+    /// use `plan.entries()` for the final slots. Do not continue or retry after an error.
+    pub fn append_split_batch_fast(
+        &mut self,
+        plan: &mut PreparedSplitAppend,
+        name: &str,
+        rate: u16,
+        pcm: &[u8],
+        progress: impl FnMut(AppendProgress) -> ControlFlow<()>,
+    ) -> Result<SplitAppendResult, AppendError> {
+        let result = self.append_split(
+            plan,
+            name,
+            rate,
+            pcm,
+            false,
+            PcmReadback::Skip,
+            true,
+            progress,
+        )?;
+        let slot = usize::from(result.sample.slot);
+        plan.names
+            .insert(slot, encode_name(name).expect("verified sample name"));
+        plan.entries.insert(
+            slot,
+            SampleListEntry {
+                slot: result.sample.slot,
+                name: name.to_owned(),
+            },
+        );
+        for entry in &mut plan.entries[slot + 1..] {
+            entry.slot += 1;
+        }
+        for (index, _) in &mut plan.native_headers {
+            *index += usize::from(slot <= *index);
+        }
+        Ok(result)
+    }
+
+    /// Verify the final inventory and the pre-existing native stereo headers.
+    pub fn verify_split_batch(&mut self, plan: &PreparedSplitAppend) -> io::Result<()> {
+        self.check_split_connection()?;
+        let result = (|| {
+            if self.split_names()? != plan.names {
+                return Err(invalid("sample list changed during batch upload"));
+            }
+            self.verify_native_headers(plan, None)
+        })();
+        self.failed |= result.is_err();
+        result
     }
 
     /// Append R using a fresh mono plan. Some samplers set stereo fields
@@ -127,7 +209,16 @@ impl<P: Read + Write + ?Sized> AkaiTextClient<'_, P> {
         pcm: &[u8],
         progress: impl FnMut(AppendProgress) -> ControlFlow<()>,
     ) -> Result<SplitAppendResult, AppendError> {
-        self.append_split(plan, name, rate, pcm, true, PcmReadback::Verify, progress)
+        self.append_split(
+            plan,
+            name,
+            rate,
+            pcm,
+            true,
+            PcmReadback::Verify,
+            false,
+            progress,
+        )
     }
 
     /// Like [`Self::append_split_right_channel`], but skip full PCM readback.
@@ -140,7 +231,16 @@ impl<P: Read + Write + ?Sized> AkaiTextClient<'_, P> {
         pcm: &[u8],
         progress: impl FnMut(AppendProgress) -> ControlFlow<()>,
     ) -> Result<SplitAppendResult, AppendError> {
-        self.append_split(plan, name, rate, pcm, true, PcmReadback::Skip, progress)
+        self.append_split(
+            plan,
+            name,
+            rate,
+            pcm,
+            true,
+            PcmReadback::Skip,
+            false,
+            progress,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -152,6 +252,7 @@ impl<P: Read + Write + ?Sized> AkaiTextClient<'_, P> {
         pcm: &[u8],
         right_channel: bool,
         readback: PcmReadback,
+        batch: bool,
         mut progress: impl FnMut(AppendProgress) -> ControlFlow<()>,
     ) -> Result<SplitAppendResult, AppendError> {
         let mut changed = false;
@@ -186,11 +287,19 @@ impl<P: Read + Write + ?Sized> AkaiTextClient<'_, P> {
                     "invalid split upload PCM, rate, size or duplicate sample name",
                 ));
             }
-            let current = self.split_snapshot(plan.standalone_mono)?;
-            if current.names != plan.names
-                || current.native_headers != plan.native_headers
-                || frames > current.max_frames as usize
-            {
+            let valid = if batch {
+                plan.standalone_mono
+                    && plan.names.len() < 255
+                    // Capacity checks already compare the live LIST after
+                    // checking the vacant slot and STAT, before SCP1WRITE.
+                    && self.checked_append_capacity(&plan.names)? as usize >= frames
+            } else {
+                let current = self.split_snapshot(plan.standalone_mono)?;
+                current.names == plan.names
+                    && current.native_headers == plan.native_headers
+                    && frames <= current.max_frames as usize
+            };
+            if !valid {
                 return Err(invalid(
                     "sample list or available capacity changed; nothing written",
                 ));
@@ -207,7 +316,7 @@ impl<P: Read + Write + ?Sized> AkaiTextClient<'_, P> {
                     "split upload cancelled before writing",
                 ));
             }
-            let slot = current.names.len() as u8;
+            let slot = plan.names.len() as u8;
             let mut command = "SCP1WRITE ".to_owned();
             for byte in [slot]
                 .iter()
@@ -219,8 +328,11 @@ impl<P: Read + Write + ?Sized> AkaiTextClient<'_, P> {
             }
             // Even a lost preparation reply can leave a header on the sampler.
             changed = true;
+            let setup_started = Instant::now();
             let ready = self.command(&command)?;
-            if ready != b"OK SCP1WRITE-1" {
+            let blocks_started = Instant::now();
+            let write_setup = blocks_started.duration_since(setup_started);
+            if ready.strip_prefix(b"OK ") != Some(crate::Capability::Scp1Write.reply()) {
                 return Err(invalid(format!(
                     "SCP1WRITE preparation failed: {}",
                     super::describe(&ready)
@@ -238,6 +350,7 @@ impl<P: Read + Write + ?Sized> AkaiTextClient<'_, P> {
                     total_blocks,
                 });
             }
+            let write_blocks = blocks_started.elapsed();
             let _ = progress(AppendProgress::Verifying {
                 total_frames: frames,
             });
@@ -267,6 +380,7 @@ impl<P: Read + Write + ?Sized> AkaiTextClient<'_, P> {
                 return Err(invalid("uploaded sample header does not match"));
             }
             let header = info.into_header();
+            sample::verify_upload_playback(&header, frames)?;
             if plan.standalone_mono
                 && !right_channel
                 && (header[0] != 3 || header[136..138] != [0xff; 2])
@@ -287,27 +401,17 @@ impl<P: Read + Write + ?Sized> AkaiTextClient<'_, P> {
                     }
                 }
             }
-            if !plan.native_headers.is_empty() {
+            if !batch && !plan.native_headers.is_empty() {
                 if self.split_names()? != names {
                     return Err(invalid("sample list changed during mono verification"));
                 }
-                for (previous, expected) in &plan.native_headers {
-                    let index = *previous + usize::from(actual_slot <= *previous);
-                    if self
-                        .sample_info(index as u8)?
-                        .map(SampleInfo::into_header)
-                        .as_ref()
-                        != Some(expected)
-                    {
-                        return Err(invalid(format!(
-                            "resident stereo header changed at slot {index}"
-                        )));
-                    }
-                }
+                self.verify_native_headers(plan, Some(actual_slot))?;
             }
             let upload_pcm = pcm_time(&self.command("SCP1PCMTIME")?, b"PCM_US ")?;
             Ok(SplitAppendResult {
                 sample: AppendResult { slot, header },
+                write_setup,
+                write_blocks,
                 upload_pcm,
                 readback_pcm,
             })
@@ -318,6 +422,27 @@ impl<P: Read + Write + ?Sized> AkaiTextClient<'_, P> {
             ram_may_have_changed: changed,
             cancelled,
         })
+    }
+
+    fn verify_native_headers(
+        &mut self,
+        plan: &PreparedSplitAppend,
+        inserted_at: Option<usize>,
+    ) -> io::Result<()> {
+        for (previous, expected) in &plan.native_headers {
+            let index = *previous + usize::from(inserted_at.is_some_and(|slot| slot <= *previous));
+            if self
+                .sample_info(index as u8)?
+                .map(SampleInfo::into_header)
+                .as_ref()
+                != Some(expected)
+            {
+                return Err(invalid(format!(
+                    "resident stereo header changed at slot {index}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn check_split_connection(&self) -> io::Result<()> {
@@ -375,18 +500,7 @@ impl<P: Read + Write + ?Sized> AkaiTextClient<'_, P> {
                 native_headers.push((usize::from(entry.slot), header));
             }
         }
-        if self.sample_info(names.len() as u8)?.is_some() {
-            return Err(invalid("append candidate is not vacant; nothing written"));
-        }
-        let memory = self.sample_memory()?;
-        let max_frames = (memory.free_bytes / 2)
-            .saturating_sub(RAM_RESERVE)
-            .min(MAX_SAMPLE_FRAMES);
-        if memory.free_blocks == 0 || max_frames == 0 || self.split_names()? != names {
-            return Err(invalid(
-                "insufficient sampler capacity or LIST changed; nothing written",
-            ));
-        }
+        let max_frames = self.checked_append_capacity(&names)?;
         Ok(PreparedSplitAppend {
             names,
             entries,
@@ -394,5 +508,21 @@ impl<P: Read + Write + ?Sized> AkaiTextClient<'_, P> {
             standalone_mono,
             native_headers,
         })
+    }
+
+    fn checked_append_capacity(&mut self, names: &[[u8; 12]]) -> io::Result<u32> {
+        if self.sample_info(names.len() as u8)?.is_some() {
+            return Err(invalid("append candidate is not vacant; nothing written"));
+        }
+        let memory = self.sample_memory()?;
+        let max_frames = (memory.free_bytes / 2)
+            .saturating_sub(crate::RAM_RESERVE as u32)
+            .min(MAX_SAMPLE_FRAMES);
+        if memory.free_blocks == 0 || max_frames == 0 || self.split_names()? != names {
+            return Err(invalid(
+                "insufficient sampler capacity or LIST changed; nothing written",
+            ));
+        }
+        Ok(max_frames)
     }
 }

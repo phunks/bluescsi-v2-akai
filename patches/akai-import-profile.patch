@@ -1,0 +1,258 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b4a7eb96c00f723c2a61accf4e1aaf379a59da24..06d5b8a1b7a4c5e3d2740680f4665bd90d783eba 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -264,6 +264,10 @@ target_include_directories(BlueSCSI PRIVATE
+ )
+ target_compile_definitions(BlueSCSI PRIVATE ${COMMON_DEFINES})
+ option(AKAI_BULK_TIMING "Log AKAI Bulk SCSI and USB timing" OFF)
++option(AKAI_IMPORT_PROFILE "Collect AKAI import wait counters on request" OFF)
++if(AKAI_IMPORT_PROFILE)
++    target_compile_definitions(BlueSCSI PRIVATE AKAI_IMPORT_PROFILE)
++endif()
+ option(SCP1_WIDE_DATA_IN "Enable experimental SCP1 DATA IN up to 16 KiB per CDB" OFF)
+ set(SCP1_DISCARD_RAW_SLOTS "OFF" CACHE STRING "Chunked discard mode: OFF, STORE, VERIFY or PCM")
+ if(NOT SCP1_DISCARD_RAW_SLOTS STREQUAL "OFF")
+diff --git a/src/BlueSCSI_akai_bulk_probe.h b/src/BlueSCSI_akai_bulk_probe.h
+index 5ea01907298d19c411c8a912c8b0c5af2a734e90..caea13c2c93eb116b9135fbc808ef555ad8f625e 100644
+--- a/src/BlueSCSI_akai_bulk_probe.h
++++ b/src/BlueSCSI_akai_bulk_probe.h
+@@ -6,6 +6,20 @@
+ #include "BlueSCSI_akai_bulk_pcm.h"
+ 
+ constexpr unsigned akaiBulkFrames = 2048;           ///< Maximum frames per bulk upload block.
++
++struct AkaiWaitProfile
++{
++    unsigned count = 0, exchanges = 0, polls = 0, chunks = 0;
++    uint64_t total = 0, send = 0, first = 0, tail = 0, delay = 0;
++};
++
++struct AkaiWaitScope
++{
++    AkaiWaitProfile *profile;
++    uint32_t start;
++    explicit AkaiWaitScope(AkaiWaitProfile *p) : profile(p), start(p ? time_us_32() : 0) {}
++    ~AkaiWaitScope() { if (profile) { ++profile->count; profile->total += time_us_32() - start; } }
++};
+ constexpr size_t akaiBulkBytes = 2 * akaiBulkFrames; ///< Maximum bytes per block of 16-bit PCM.
+ static_assert(akaiBulkBytes <= sizeof(akaiBulkPcm), "Bulk upload PCM scratch too small");
+ 
+@@ -42,8 +56,9 @@ int akaiBulkBlock(const uint8_t *pcm, size_t bytes)
+ /// @param context Opaque pointer passed to the service callback.
+ /// @return 0 on verified ACK (caller owns bulk mode), otherwise the snprintf result after attempting cleanup.
+ size_t akaiBulkPrepare(uint8_t slot, unsigned frames, unsigned rate, bool probe, char *response, size_t capacity,
+-                       const uint8_t *name, void (*service)(void *), void *context)
++                       const uint8_t *name, void (*service)(void *), void *context, AkaiWaitProfile *profile = nullptr)
+ {
++    AkaiWaitScope timing(profile);
+     uint8_t raw[192] = {3, 1, 60, 12, 31, 22, 21, 30, 15, 29, 30, 10, 10, 10, 10, 0x80}; // BULKTEST
+     if (name)
+         memcpy(raw + 3, name, akaiNameBytes);
+@@ -106,12 +121,18 @@ size_t akaiBulkPrepare(uint8_t slot, unsigned frames, unsigned rate, bool probe,
+         if (status == 0)
+         {
+             stage = "header";
++            const uint32_t sentAt = profile ? time_us_32() : 0;
+             status = akaiCommand(send, nullptr, 0, header, sizeof(header));
++            if (profile) profile->send += time_us_32() - sentAt;
+         }
+         if (status == 0)
+         {
+             stage = "header-ack";
+             bool ackReceived = false;
++            const uint32_t waitStart = profile ? time_us_32() : 0;
++            uint32_t firstAt = waitStart;
++            bool sawChunk = false;
++            if (profile) ++profile->exchanges;
+ #ifdef AKAI_BULK_TIMING
+             unsigned polls = 0, emptyPolls = 0;
+             const uint32_t ackStart = time_us_32();
+@@ -123,6 +144,7 @@ size_t akaiBulkPrepare(uint8_t slot, unsigned frames, unsigned rate, bool probe,
+                 ++polls;
+ #endif
+                 status = akaiCommand(akaiPoll, pending, sizeof(pending));
++                if (profile) ++profile->polls;
+                 if (status != 0) break;
+                 const size_t chunk = (size_t(pending[0]) << 16) | (size_t(pending[1]) << 8) | pending[2];
+ #ifdef AKAI_BULK_TIMING
+@@ -130,6 +152,11 @@ size_t akaiBulkPrepare(uint8_t slot, unsigned frames, unsigned rate, bool probe,
+ #endif
+                 if (chunk)
+                 {
++                    if (profile)
++                    {
++                        ++profile->chunks;
++                        if (!sawChunk) { sawChunk = true; firstAt = time_us_32(); }
++                    }
+                     advertised = chunk;
+                     if (chunk > sizeof(received) - count)
+                     {
+@@ -162,6 +189,7 @@ size_t akaiBulkPrepare(uint8_t slot, unsigned frames, unsigned rate, bool probe,
+                         break;
+                     }
+                 }
++                const uint32_t delayAt = profile ? time_us_32() : 0;
+                 if (service)
+                 {
+                     const uint32_t delayStart = time_us_32();
+@@ -173,8 +201,15 @@ size_t akaiBulkPrepare(uint8_t slot, unsigned frames, unsigned rate, bool probe,
+                 }
+                 else
+                     platform_delay_ms_with_usb(10);
++                if (profile) profile->delay += time_us_32() - delayAt;
+                 platform_reset_watchdog();
+             }
++            if (profile)
++            {
++                const uint32_t done = time_us_32();
++                profile->first += (sawChunk ? firstAt : done) - waitStart;
++                if (sawChunk) profile->tail += done - firstAt;
++            }
+             if (status == 0 && (!ackReceived || !tud_cdc_connected() || uint32_t(platform_millis() - start) >= 5000))
+                 status = -5;
+             headerAckFailed = status != 0;
+diff --git a/src/BlueSCSI_akai_serial.h b/src/BlueSCSI_akai_serial.h
+index 852aa2ff8129daf8cc0a725a09986592afb71b9b..2ab5f14147f4dff919a8cf2574cf484d3f976c0e 100644
+--- a/src/BlueSCSI_akai_serial.h
++++ b/src/BlueSCSI_akai_serial.h
+@@ -488,6 +488,11 @@ void akaiSerialPoll(int initiatorId, bool uploadEnabled, bool keygroupWriteEnabl
+     auto &response = responseStorage.bytes;
+     static_assert(3 + 2 * akaiBinaryReadMaxFrames <= sizeof(response), "Binary Bulk PCM reply must fit the CDC buffer");
+     static size_t sent = 0, length = 0;
++#ifdef AKAI_IMPORT_PROFILE
++    static bool profileActive = false;
++    static AkaiWaitProfile profiles[6];
++    constexpr const char *profileNames[] = {"setup", "kadd", "kset", "pdat", "kdat", "xset"};
++#endif
+ #ifdef AKAI_BULK_TIMING
+     static bool bulkReply = false;
+     static uint32_t bulkReplyStart = 0;
+@@ -620,6 +625,10 @@ void akaiSerialPoll(int initiatorId, bool uploadEnabled, bool keygroupWriteEnabl
+ 
+         bool ping = !overflow && lineLen == 4 && memcmp(line, "PING", 4) == 0;
+         const bool firmwareVersion = !overflow && lineLen == 5 && memcmp(line, "FWVER", 5) == 0;
++#ifdef AKAI_IMPORT_PROFILE
++        const bool profileStart = !overflow && lineLen == 12 && !memcmp(line, "AKPROF START", 12);
++        const bool profileRead = !overflow && lineLen == 6 && !memcmp(line, "AKPROF", 6);
++#endif
+         bool list = !overflow && lineLen == 4 && memcmp(line, "LIST", 4) == 0;
+         bool readCaps = !overflow && lineLen == 8 && memcmp(line, "READCAPS", 8) == 0;
+         bool infoCaps = !overflow && lineLen == 8 && memcmp(line, "INFOCAPS", 8) == 0;
+@@ -760,6 +769,35 @@ void akaiSerialPoll(int initiatorId, bool uploadEnabled, bool keygroupWriteEnabl
+         lineLen = 0;
+         overflow = false;
+         sent = 0;
++#ifdef AKAI_IMPORT_PROFILE
++        if (profileStart || profileRead)
++        {
++            if (upload.remaining || bulkUpload.remaining || cdbSession || workKeygroupPending)
++                length = snprintf(response, sizeof(response), "ERR transfer-active\n");
++            else if (profileStart)
++            {
++                for (auto &p : profiles) p = {};
++                profileActive = true;
++                length = snprintf(response, sizeof(response), "OK AKPROF-1\n");
++            }
++            else
++            {
++                profileActive = false;
++                length = snprintf(response, sizeof(response), "AKPROF-1 us");
++                for (unsigned n = 0; n < sizeof(profiles) / sizeof(profiles[0]); ++n)
++                {
++                    const auto &p = profiles[n];
++                    length += snprintf(response + length, sizeof(response) - length,
++                        " %s=%u,%u,%u,%u,%llu,%llu,%llu,%llu,%llu", profileNames[n],
++                        p.count, p.exchanges, p.polls, p.chunks, (unsigned long long)p.total,
++                        (unsigned long long)p.send, (unsigned long long)p.first,
++                        (unsigned long long)p.tail, (unsigned long long)p.delay);
++                }
++                response[length++] = '\n';
++            }
++            return;
++        }
++#endif
+         // Reject the retired display-only write before opening a sampler session.
+         if (retiredPanelWrite)
+         {
+@@ -793,7 +831,11 @@ void akaiSerialPoll(int initiatorId, bool uploadEnabled, bool keygroupWriteEnabl
+                         length = snprintf(response, sizeof(response), "ERR scp1-write\n");
+                     else
+                     {
+-                        length = akaiBulkPrepare(meta[0], frames, rate, false, response, sizeof(response), meta + 6, nullptr, nullptr);
++                        AkaiWaitProfile *profile = nullptr;
++#ifdef AKAI_IMPORT_PROFILE
++                        if (profileActive) profile = &profiles[0];
++#endif
++                        length = akaiBulkPrepare(meta[0], frames, rate, false, response, sizeof(response), meta + 6, nullptr, nullptr, profile);
+                         if (!length)
+                         {
+                             *preparedPcm = 2 * frames;
+@@ -1381,7 +1423,15 @@ void akaiSerialPoll(int initiatorId, bool uploadEnabled, bool keygroupWriteEnabl
+         uint8_t pending[3] = {};
+         const char *stage = "enable";
+         size_t count = 0;
++        AkaiWaitProfile *profile = nullptr;
++#ifdef AKAI_IMPORT_PROFILE
++        if (profileActive)
++            profile = keygroupAdd ? &profiles[1] : keygroupWrite ? &profiles[2] :
++                      program ? &profiles[3] : keygroup ? &profiles[4] : sampleEdit ? &profiles[5] : nullptr;
++#endif
++        AkaiWaitScope timing(profile);
+         auto exchange = [&](const uint8_t *message, size_t bytes) -> int {
++            if (profile) ++profile->exchanges;
+             count = 0;
+             stage = "initial-poll";
+             int status = akaiCommand(akaiPoll, pending, sizeof(pending));
+@@ -1394,22 +1444,33 @@ void akaiSerialPoll(int initiatorId, bool uploadEnabled, bool keygroupWriteEnabl
+             {
+                 stage = "send";
+                 const uint8_t send[6] = {0x0c, 0, 0, uint8_t(bytes >> 8), uint8_t(bytes), 0};
++                const uint32_t sentAt = profile ? time_us_32() : 0;
+                 status = akaiCommand(send, nullptr, 0, message, bytes);
++                if (profile) profile->send += time_us_32() - sentAt;
+             }
+             if (status == 0)
+             {
+                 // The sampler can return one SysEx in multiple MIDI-over-SCSI reads.
+                 // Keep the interface enabled until the end of the same reply.
+                 const uint32_t start = platform_millis();
++                const uint32_t waitStart = profile ? time_us_32() : 0;
++                uint32_t firstAt = waitStart;
++                bool sawChunk = false;
+                 do
+                 {
+                     stage = "poll";
+                     status = akaiCommand(akaiPoll, pending, sizeof(pending));
++                    if (profile) ++profile->polls;
+                     if (status != 0) break;
+                     const size_t chunk = (static_cast<size_t>(pending[0]) << 16) |
+                                          (static_cast<size_t>(pending[1]) << 8) | pending[2];
+                     if (chunk)
+                     {
++                        if (profile)
++                        {
++                            ++profile->chunks;
++                            if (!sawChunk) { sawChunk = true; firstAt = time_us_32(); }
++                        }
+                         if (chunk > sizeof(reply) - count)
+                         {
+                             stage = "reply-too-large";
+@@ -1423,9 +1484,17 @@ void akaiSerialPoll(int initiatorId, bool uploadEnabled, bool keygroupWriteEnabl
+                         count += chunk;
+                         if (reply[count - 1] == 0xf7) break;
+                     }
++                    const uint32_t delayAt = profile ? time_us_32() : 0;
+                     platform_delay_ms_with_usb(10);
++                    if (profile) profile->delay += time_us_32() - delayAt;
+                     platform_reset_watchdog();
+                 } while (static_cast<uint32_t>(platform_millis() - start) < 2000 && tud_cdc_connected());
++                if (profile)
++                {
++                    const uint32_t done = time_us_32();
++                    profile->first += (sawChunk ? firstAt : done) - waitStart;
++                    if (sawChunk) profile->tail += done - firstAt;
++                }
+                 if (status == 0 && (count == 0 || reply[count - 1] != 0xf7))
+                 {
+                     stage = count == 0 ? "reply-timeout" : "reply-incomplete";

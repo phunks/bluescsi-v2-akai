@@ -3382,6 +3382,54 @@ index 0000000000000000000000000000000000000000..c0e7457558a6537fe9d3f6347536e9c1
 +    return 0;
 +}
 \ No newline at end of file
+diff --git a/src/BlueSCSI_akai_panel.h b/src/BlueSCSI_akai_panel.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac0a20b8a9a9cb34101794bac17ec7d2d0e84338
+--- /dev/null
++++ b/src/BlueSCSI_akai_panel.h
+@@ -0,0 +1,42 @@
++/// @file
++/// @brief Read the XL front-panel mode register.
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++namespace {
++constexpr uint8_t akaiPanelRead[] = {0xf0, 0x47, 0, 0x33, 0x48, 91, 0, 1, 0, 0, 1, 0, 0xf7};
++constexpr uint8_t akaiPanelReply[] = {0xf0, 0x47, 0, 0x34, 0x48, 91, 0, 1, 0, 0, 1, 0};
++constexpr uint8_t akaiPanelPageRead[] = {0xf0, 0x47, 0, 0x33, 0x48, 15, 0, 2, 0, 0, 2, 0, 0xf7};
++constexpr uint8_t akaiPanelFlagsRead[] = {0xf0, 0x47, 0, 0x33, 0x48, 51, 0, 3, 0, 0, 4, 0, 0xf7};
++
++bool akaiPanelPageValid(const uint8_t *reply, size_t count)
++{
++    constexpr uint8_t header[] = {0xf0, 0x47, 0, 0x34, 0x48, 15, 0, 2, 0, 0, 2, 0};
++    return count == 17 && !memcmp(reply, header, sizeof(header)) &&
++        reply[12] <= 15 && reply[13] <= 15 && reply[14] <= 15 && reply[15] <= 15 && reply[16] == 0xf7;
++}
++
++bool akaiPanelDecode(const uint8_t *reply, size_t count, uint8_t &mode)
++{
++    if (count != 15 || memcmp(reply, akaiPanelReply, sizeof(akaiPanelReply)) != 0 ||
++        reply[12] > 15 || reply[13] > 15 || reply[14] != 0xf7)
++        return false;
++    mode = reply[12] | (reply[13] << 4);
++    return true;
++}
++
++/// @brief Read and validate the mode without writing any panel registers.
++template <typename Exchange, typename Connected>
++int akaiReadPanelMode(uint8_t *reply, size_t &count, const char *&error,
++                      Exchange exchange, Connected connected)
++{
++    if (!connected()) { error = "disconnected"; return 0; }
++    const int status = exchange(akaiPanelRead, sizeof(akaiPanelRead));
++    uint8_t mode;
++    if (!status && !akaiPanelDecode(reply, count, mode)) error = "invalid-panel-mode-reply";
++    return status;
++}
++} // namespace
 diff --git a/src/BlueSCSI_akai_sample_edit.h b/src/BlueSCSI_akai_sample_edit.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..ac09466065922a39b3f58b6ac925f05701012985
@@ -3679,10 +3727,10 @@ index 0000000000000000000000000000000000000000..ac09466065922a39b3f58b6ac925f057
 \ No newline at end of file
 diff --git a/src/BlueSCSI_akai_serial.h b/src/BlueSCSI_akai_serial.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..9af9f90e5bea8e9d2d586ff6cd3cac1844e61854
+index 0000000000000000000000000000000000000000..4b18d0ea5fb42d8a2259dbc8a9c9df368a5bd8a8
 --- /dev/null
 +++ b/src/BlueSCSI_akai_serial.h
-@@ -0,0 +1,1572 @@
+@@ -0,0 +1,1592 @@
 +/// @file
 +/// @brief USB CDC command dispatch and SDS upload state for the AKAI initiator.
 +#pragma once
@@ -3693,7 +3741,7 @@ index 0000000000000000000000000000000000000000..9af9f90e5bea8e9d2d586ff6cd3cac18
 +constexpr int akaiTarget = 6;        ///< Fixed SCSI ID of the AKAI sampler, not the initiator.
 +constexpr size_t akaiMaxReply = 4096; ///< Reply budget in bytes before CDC hex encoding and framing.
 +constexpr unsigned akaiFirmwareApiVersion = 1; ///< Version of the FWVER response schema.
-+constexpr char akaiFirmwareVersion[] = "0.2.0"; ///< Release version of this AKAI firmware patch.
++constexpr char akaiFirmwareVersion[] = "0.3.0"; ///< Release version of this AKAI firmware patch.
 +
 +// Set only during a pipelined transfer. The callback services CDC, never SCSI.
 +void (*akaiBulkService)(void *) = nullptr;
@@ -3935,6 +3983,7 @@ index 0000000000000000000000000000000000000000..9af9f90e5bea8e9d2d586ff6cd3cac18
 +#include "BlueSCSI_akai_stereo.h"
 +#include "BlueSCSI_akai_multi.h"
 +#include "BlueSCSI_akai_global.h"
++#include "BlueSCSI_akai_panel.h"
 +
 +constexpr unsigned akaiStreamMaxFrames = 32768;
 +constexpr size_t akaiWideWindowBytes = 3 + 2 * akaiWideReadMaxFrames;
@@ -4308,6 +4357,10 @@ index 0000000000000000000000000000000000000000..9af9f90e5bea8e9d2d586ff6cd3cac18
 +        bool readCaps = !overflow && lineLen == 8 && memcmp(line, "READCAPS", 8) == 0;
 +        bool infoCaps = !overflow && lineLen == 8 && memcmp(line, "INFOCAPS", 8) == 0;
 +        bool samplerStatus = !overflow && lineLen == 4 && memcmp(line, "STAT", 4) == 0;
++        const bool panelMode = !overflow && lineLen == 4 && memcmp(line, "MODE", 4) == 0;
++        const bool panelPage = !overflow && lineLen == 8 && memcmp(line, "MODEPAGE", 8) == 0;
++        const bool panelFlags = !overflow && lineLen == 9 && memcmp(line, "MODEFLAGS", 9) == 0;
++        const bool retiredPanelWrite = !overflow && lineLen >= 7 && memcmp(line, "MODESET", 7) == 0;
 +        const bool hardwareStatus = !overflow && lineLen == 6 && memcmp(line, "HWSTAT", 6) == 0;
 +        const bool hardwareCaps = !overflow && lineLen == 6 && memcmp(line, "HWCAPS", 6) == 0;
 +        const bool globalRead = !overflow && lineLen == 4 && memcmp(line, "GDAT", 4) == 0;
@@ -4440,6 +4493,12 @@ index 0000000000000000000000000000000000000000..9af9f90e5bea8e9d2d586ff6cd3cac18
 +        lineLen = 0;
 +        overflow = false;
 +        sent = 0;
++        // Reject the retired display-only write before opening a sampler session.
++        if (retiredPanelWrite)
++        {
++            length = snprintf(response, sizeof(response), "ERR unsupported-panel-write\n");
++            return;
++        }
 +        if (beginScp1 || preparePcm || prepareCaps || pcmTime)
 +        {
 +            if (upload.remaining || bulkUpload.remaining || cdbSession || workKeygroupPending)
@@ -4908,7 +4967,7 @@ index 0000000000000000000000000000000000000000..9af9f90e5bea8e9d2d586ff6cd3cac18
 +                              initiatorId == 7 ? "AKAI-HARDWARE-1" : "ERR initiator-id-must-be-7");
 +            return;
 +        }
-+        const bool metadata = list || programs || program || keygroup || samplerStatus || hardwareStatus || globalRead || globalWrite || multiAssign || sample || sampleDelete || programRename || programDelete ||
++        const bool metadata = list || programs || program || keygroup || samplerStatus || panelMode || panelPage || panelFlags || hardwareStatus || globalRead || globalWrite || multiAssign || sample || sampleDelete || programRename || programDelete ||
 +                              newProgram || newKeygroup || keygroupAdd || keygroupDelete || loopWrite || clearWrite || trimWrite ||
 +                              programWrite || sampleEdit || sampleRename || stereo || multiRead || multiWrite;
 +        if (programWriteCaps || programEditCaps || (programWrite && (!programWriteEnabled || initiatorId != 7)))
@@ -5179,6 +5238,15 @@ index 0000000000000000000000000000000000000000..9af9f90e5bea8e9d2d586ff6cd3cac18
 +                else if (globalRead || globalWrite)
 +                    status = akaiGlobalAccess(globalWrite ? edit : nullptr, edit + akaiGlobalBytes,
 +                                              reply, count, guardError, exchange, tud_cdc_connected, settle);
++                else if (panelFlags)
++                    status = exchange(akaiPanelFlagsRead, sizeof(akaiPanelFlagsRead));
++                else if (panelPage)
++                {
++                    status = exchange(akaiPanelPageRead, sizeof(akaiPanelPageRead));
++                    if (!status && !akaiPanelPageValid(reply, count)) guardError = "invalid-panel-page-reply";
++                }
++                else if (panelMode)
++                    status = akaiReadPanelMode(reply, count, guardError, exchange, tud_cdc_connected);
 +                else if (multiRead || multiWrite)
 +                    status = akaiMultiAccess(multiWrite ? edit : &multiTarget, multiWrite, reply, count, guardError,
 +                                             exchange, tud_cdc_connected, settle, multiRoutingEnabled);

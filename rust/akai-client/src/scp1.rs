@@ -5,18 +5,21 @@ use std::time::{Duration, Instant};
 use crate::{
     invalid,
     sample::{SampleInfo, SampleListEntry, SampleMemory},
+    scsi_midi::{cdb, pending_bytes, DISABLE as LEAVE_BULK},
 };
 
 mod append;
-pub(crate) use append::encode_name;
-pub use append::{AppendError, AppendProgress, AppendResult, PreparedAppend};
+pub(crate) use crate::sample::encode_name;
+pub use append::{
+    AppendError, AppendProgress, AppendResult, MetadataRequest, MidiSession, PreparedAppend,
+    XlEffectsSnapshot,
+};
 
 const HEADER_BYTES: usize = 16;
 const CHUNK_BYTES: usize = 2048;
 const WINDOW_FRAMES: u32 = 32_768;
 const PCM_FLAG: u16 = 0x40;
 const ENTER_BULK: [u8; 6] = [9, 0, 1, 1, 0, 0];
-const LEAVE_BULK: [u8; 6] = [9, 0, 0, 0, 0, 0];
 
 /// Validated capabilities for an already-open SCP1 connection.
 #[derive(Clone, Copy)]
@@ -75,6 +78,13 @@ impl<'a, P: Read + Write + ?Sized> Scp1Client<'a, P> {
         let mut client = Self::new(port, target)?;
         client.capabilities()?;
         Ok(client)
+    }
+
+    /// Switch a fresh idle Hybrid CDC port to SCP1 and connect without probing PCM.
+    /// The caller still owns the port and must drop DTR and close it before using text again.
+    pub fn connect_hybrid_metadata(port: &'a mut P, target: u8) -> io::Result<Self> {
+        Self::switch_to_scp1(port, target)?;
+        Self::connect_metadata(port, target)
     }
 
     /// Obtain the validated base capabilities, plus the PCM mode if already
@@ -180,8 +190,10 @@ impl<'a, P: Read + Write + ?Sized> Scp1Client<'a, P> {
         Self::connect(port, target)
     }
 
-    /// Switch a fresh idle Hybrid port to SCP1 without probing any capabilities.
-    /// On failure, close the port before sending anything else.
+    /// Switch an idle Hybrid port to SCP1 without probing any capabilities.
+    /// `SCP1BEGIN` is one-way: never send CDC text on this connection again,
+    /// even when the acknowledgement is lost. Drop DTR, close the port and
+    /// wait [`crate::HYBRID_TEARDOWN`] before reopening it.
     pub fn switch_to_scp1(port: &mut P, target: u8) -> io::Result<()> {
         if target > 7 {
             return Err(io::Error::new(
@@ -360,6 +372,13 @@ impl<'a, P: Read + Write + ?Sized> Scp1Client<'a, P> {
     }
 
     fn control(&mut self, cdb: [u8; 6], output: &[u8], input: &mut [u8]) -> io::Result<()> {
+        self.ensure_connected()?;
+        let result = self.control_request(cdb, output, input);
+        self.failed = result.is_err();
+        result
+    }
+
+    fn control_request(&mut self, cdb: [u8; 6], output: &[u8], input: &mut [u8]) -> io::Result<()> {
         let tag = self.tag();
         self.send(tag, cdb, input.len(), output, 0)?;
         self.port.flush()?;
@@ -376,7 +395,7 @@ impl<'a, P: Read + Write + ?Sized> Scp1Client<'a, P> {
     fn pending(&mut self, bulk: bool) -> io::Result<usize> {
         let mut size = [0; 3];
         self.control(cdb(0x0d, 0, bulk), &[], &mut size)?;
-        Ok(u32::from_be_bytes([0, size[0], size[1], size[2]]) as usize)
+        pending_bytes(&size).map(|size| size as usize)
     }
 
     fn read_pair(&mut self, first: &mut [u8], second: Option<&mut [u8]>) -> io::Result<()> {
@@ -447,18 +466,6 @@ fn septets(mut value: u32, bytes: &mut [u8]) {
         *byte = (value & 0x7f) as u8;
         value >>= 7;
     }
-}
-
-fn cdb(op: u8, size: usize, bulk: bool) -> [u8; 6] {
-    let size = (size as u32).to_be_bytes();
-    [
-        op,
-        0,
-        size[1],
-        size[2],
-        size[3],
-        if bulk { 0x80 } else { 0 },
-    ]
 }
 
 fn request_header(

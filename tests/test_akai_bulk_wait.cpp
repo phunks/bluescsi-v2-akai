@@ -53,6 +53,12 @@ static int akaiCommand(const uint8_t *cmd, uint8_t *in = nullptr, size_t inBytes
     if (cmd == akaiPoll)
     {
         assert(inBytes == 3);
+        if (headerSent && nextReply < replies.size() && replies[nextReply].empty())
+        {
+            ++nextReply;
+            memset(in, 0, inBytes);
+            return 0;
+        }
         const size_t pending = headerSent && nextReply < replies.size() ? replies[nextReply].size() : 0;
         assert(pending < 256);
         in[0] = in[1] = 0;
@@ -144,6 +150,26 @@ int main()
                    strstr(reply, terminal.empty() ? "ERR bulk-header-ack -5" : "ERR bulk-header-ack -6"));
     }
     puts("Bulk preparation without PCM: ACK, timeout and NAK cases passed");
+
+#ifdef AKAI_IMPORT_PROFILE
+    AkaiWaitProfile profile;
+    for (unsigned run = 1; run <= 2; ++run)
+    {
+        // Empty poll, WAIT, then ACK: one delay before and one after first reply.
+        replies = {Bytes{}, wait06, ack};
+        nextReply = now = pcmWrites = disables = 0;
+        headerSent = false;
+        char status[256] = {};
+        assert(akaiBulkPrepare(4, 1, 44100, false, status, sizeof(status), nullptr,
+                               nullptr, nullptr, &profile) == 0);
+        assert(nextReply == replies.size() && pcmWrites == 0);
+        assert(profile.count == run && profile.exchanges == run);
+        assert(profile.polls == 3 * run && profile.chunks == 2 * run);
+        assert(profile.total == 20000 * run && profile.delay == 20000 * run);
+        assert(profile.send == 0 && profile.first == 10000 * run && profile.tail == 10000 * run);
+    }
+    puts("Import profile separates first-reply and completion waits without changing the exchange");
+#endif
 
     AkaiBulkUpload upload;
     replies = {ack};
