@@ -34,8 +34,9 @@ pub use sample::{
 };
 pub use sample_header::{edit_cdc_sample, HeaderEdit, LoopSlot, SampleHeader, TRIM_LOOP_CONFLICT};
 pub use scp1::{
-    AppendError, AppendProgress, AppendResult, MetadataRequest, MidiSession, PreparedAppend,
-    Scp1Capabilities, Scp1Client, XlEffectsSnapshot,
+    AppendError, AppendProgress, AppendResult, MetadataRequest, MidiSession, PcmReadPipeline,
+    PcmReadProtocol, PcmReadWindow, PreparedAppend, Scp1Capabilities, Scp1Client, Scp1Config,
+    XlEffectsSnapshot,
 };
 pub use text::decode_hex;
 pub use text::pcm::{select_cdc_sample_for_play, CdcPcmMode};

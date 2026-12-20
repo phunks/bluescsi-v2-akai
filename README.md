@@ -8,9 +8,15 @@
 
 This experimental firmware patch uses a BlueSCSI v2 (2023.9a or later) as a SCSI initiator to control AKAI samplers from a computer over USB CDC serial. You do not need a VST plug-in, Rust, or the host CLI to build the firmware. See `LICENSE` for the upstream license.
 
+## Verified SCP1 streaming read results
+
+On S3200XL OS 2.00, Python Hybrid `benchmark` with CP64 streaming reads, a 2 MiB sampler window and pipeline 4 read a resident mono sample 10 times with **Decode A** (an experimental Pico patch, not merged into `main` and not included in the normal release UF2). The median for the 1,119,344-byte short sample was **1819.91 ms** (**600.64 KiB/s**); the 2,141,380-byte long sample (2 MiB + 44,228 bytes, 1,070,690 frames) had a median of **3481.67 ms** (**600.63 KiB/s**). Every trial matched the reference PCM. The long 10-run session recorded 440 commands with zero failed or interrupted commands, 10,120/10,120 immediate restarts, and no PCM transmit-frame wait. The baseline Pico build with the same P4 settings had a 10-run short-sample median of **1823.27 ms** (**599.53 KiB/s**).
+
+The normal `--fast-read` preset remains a 512 KiB sampler window with CP32 and pipeline 2; uploads still default to split control, and this experiment adds no Rust client or app support. See the [S3200XL Decode A results](docs/bluescsi-akai-roundtrip.md#s3200xl-os-200-decode-a-streaming-read-comparison), [reproduction commands](docs/bluescsi-akai-roundtrip.md#reproduce-the-decode-a-benchmark), and [CP64/window notes](docs/bluescsi-akai-roundtrip.md#experimental-1-mib-and-2-mib-sampler-windows).
+
 ## Verified SCP1 round trip
 
-In one RP2040 hardware run, the now-deprecated `Scp1Client::append_sample()` wrote **64 KiB of PCM** to a new slot and verified the header and every PCM byte on readback in **517.382 ms**. That time includes the append's preflight, Bulk setup and exit, and verified readback, but not the initial connection. It is not a measurement of split-control upload, a one-way transfer rate, or a benchmark of the release UF2. See the [hardware round-trip guide](docs/bluescsi-akai-roundtrip.md#direct-scp1-verify-an-append-with-the-rust-client) for the build and measurement details.
+In one RP2040 hardware run, the now-deprecated `Scp1Client::append_sample()` wrote **64 KiB of PCM** to a new slot and verified the header and every PCM byte on readback in **517.382 ms**. That time includes the append's preflight, Bulk setup and exit, and verified readback, but not the initial connection. It is not a measurement of split-control upload, a one-way transfer rate, or a benchmark of the release UF2. See the [hardware round-trip guide](docs/bluescsi-akai-roundtrip.md#historical-direct-scp1-append-measurement) for the build and measurement details.
 
 ## SCP1 passthrough quick start
 

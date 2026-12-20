@@ -31,6 +31,208 @@ python3 tools/bluescsi_akai_passthrough.py "$PORT" --hybrid \
 Run from the repository root. `--apply` permits the RAM write. The CLI uses
 `SCP1WRITE` for the upload and `BPSRT` for timed PCM readback.
 
+## Fast SCP1 streaming readback (read-only)
+
+On a dedicated Hybrid bus, use a resident unlinked mono sample and its
+matching PCM16LE WAV. Replace `4` with the actual slot. This checks the
+entire PCM after each read, without appending anything:
+
+```sh
+python3 tools/bluescsi_akai_passthrough.py "$PORT" --hybrid benchmark 4 "$WAV" \
+  --pcm-in --window-bytes 524288 --block-bytes 32768 --pipeline 2 --runs 20
+```
+
+This is a **512 KiB sampler request**, split into 32 KiB SCSI commands with
+two outstanding at a time, not a 512 KiB allocation on the Pico. CP32 probes
+the bridge's command support, not the sampler's maximum request size. Check
+each model/OS with read-only tests before using large requests for verification.
+Stop and reconnect after any transfer error. Do not automatically retry a write.
+
+`--fast-read` remains a reproducible fixed preset using CP32 and pipeline 2.
+Pipeline 4 (P4) is supported with explicit options; in the earlier CP32
+measurements (different run counts, so a reference comparison only), pipeline 4
+was about 0.9% faster than pipeline 2. Use
+`--pcm-in --window-bytes 524288 --block-bytes 32768 --pipeline 4` for P4.
+
+**Experimental CP64 comparison (validated on S3200XL OS 2.00 at 512 KiB).** Use a backed-up
+sampler, one client, and a known resident mono sample. Keep the last working
+UF2. With timing enabled, run each command separately and check the result
+before continuing. Stop and reconnect on any error. Do not use an upload
+to test support. A 64 KiB write does not establish 64 KiB read support.
+
+```sh
+python3 tools/bluescsi_akai_passthrough.py "$PORT" --hybrid benchmark 4 "$WAV" --fast-read --runs 1
+python3 tools/bluescsi_akai_passthrough.py "$PORT" --hybrid benchmark 4 "$WAV" \
+  --pcm-in --window-bytes 524288 --block-bytes 65536 --pipeline 2 --runs 1 --timing
+python3 tools/bluescsi_akai_passthrough.py "$PORT" --hybrid last-timing --json
+```
+
+For 1,119,344 PCM bytes expect 17 full reads and a 5,232-byte tail, 547
+chunks and 529 internal boundaries (versus 35 reads and 512 boundaries for
+CP32). Check exact PCM equality, `bulk_bytes`, `failed` and `interrupted`
+before comparing speed. `last-timing` covers the **whole** previous session.
+
+### S3200XL OS 2.00: CP64 validation, 2026-12-20
+
+SCSI ID 6, slot 4 `LOGIC01`, mono 44.1 kHz, 559,672 frames (1,119,344 PCM
+bytes). Python Hybrid benchmark, 512 KiB window, pipeline 2. Release Pico
+build with streaming reads, patch blob `a274a21ade403314b36b37cc0d2981e53fb007f7`,
+UF2 SHA-256 `5338ce413dbc17c24b966a13e410b93cea3daf745cc7680e367a76f79e258359`.
+
+| CDB | Runs | Median ms | KiB/s | PCM CDBs per read |
+|---|---:|---:|---:|---:|
+| CP32 | 1 | 2003.29 | 545.66 | 35 |
+| CP64 | 1 | 1919.36 | 569.52 | 18 |
+| CP64 | 10 | 1920.07 | 569.31 | 18 |
+
+The CP64 benchmark verified PCM against the reference. The ten-run session
+recorded 330 commands, zero failures or interruptions, 11,193,440 Bulk IN
+bytes across 180 reads, 5,470 chunks, 5,290 immediate restarts in 5,290
+internal boundaries, and no observed wait for a free PCM transmit frame.
+
+Separate-host 24 MHz captures (local files, not bundled) showed no invalid
+handshakes. In `s3200xl_202612201429_download.sr` (CP32) and
+`s3200xl_202612201552_download.sr` (CP64), PCM first-to-last REQ spans were
+1,951.78 and 1,865.97 ms. Inter-phase gaps fell from 301.99 to 194.88 ms;
+the sum of within-phase spans rose from 1,649.78 to 1,671.09 ms. Each full
+CDB had 7 and 15 long ACK-release to next-REQ intervals respectively
+(median 531.58 µs in both). This is a bus observation, not proof of a
+particular sampler buffer size. The captures are not host benchmark times.
+
+### Experimental 1 MiB and 2 MiB sampler windows
+
+Python `benchmark` and `download` only, with explicit `--pcm-in`. Keep the
+same CP64 UF2; no Pico buffer change. `--fast-read` still fixes the window
+at 512 KiB and uses CP32. Run the following **one at a time** and stop on
+any error or PCM mismatch. Query `last-timing` before starting another read.
+
+```sh
+python3 tools/bluescsi_akai_passthrough.py "$PORT" --hybrid benchmark 4 "$WAV" \
+  --pcm-in --window-bytes 1048576 --block-bytes 65536 --pipeline 2 --runs 1 --timing
+python3 tools/bluescsi_akai_passthrough.py "$PORT" --hybrid last-timing --json
+```
+
+After a successful check, repeat with `--window-bytes 2097152`. The window
+is a ceiling, not padding: request `min(remaining PCM bytes, window)` each
+time. The CDB count stays at 18 for this sample; the number of Bulk sessions
+changes. With one ready poll per window, expected counts are:
+
+| Window ceiling | Actual PCM requests (bytes) | Commands | Inner gaps | Batch boundary gaps |
+|---|---|---:|---:|---:|
+| 512 KiB | 524288 + 524288 + 70768 | 33 | 9 | 6 |
+| 1 MiB | 1048576 + 70768 | 28 | 9 | 7 |
+| 2 MiB | 1119344 | 23 | 9 | 8 |
+
+A successful single request here validates **1,119,344 bytes**, not a full
+2 MiB. Use at least 1,048,576 mono 16-bit frames to test an actual 2 MiB
+request. Neither the CP64 probe nor this particular OS establishes a safe
+window ceiling for other samplers.
+
+### S3200XL OS 2.00: Decode A streaming read comparison
+
+Python Hybrid `benchmark` on S3200XL OS 2.00 (SCSI ID 6, slot 4 `LOGIC01`),
+with `--pcm-in`, a 2 MiB window, `--block-bytes 65536` (CP64) and
+`--pipeline 4`. The short sample is mono 44.1 kHz, 559,672 frames
+(1,119,344 PCM bytes). The long sample has 1,070,690 frames (2,141,380 PCM
+bytes = 2 MiB + 44,228 bytes); its source rate was not recorded.
+
+The baseline is the release Pico build with streaming reads above (SHA-256
+`5338ce413dbc17c24b966a13e410b93cea3daf745cc7680e367a76f79e258359`). The
+Decode A result uses an experimental Pico build (SHA-256
+`2b5230cd5d37526023dd77bc3d127feb40aaec18921a232c6dab9586221b0349`).
+Decode A is an experimental decode-path patch, not merged into `main` and
+not included in the normal release UF2. It changes no CDC framing, leaves
+`--fast-read` at 512 KiB / CP32 / pipeline 2 and split-control upload as the
+default, and adds no Rust client or app support.
+
+| Build | Sample | Runs | Median ms | KiB/s |
+|---|---|---:|---:|---:|
+| Baseline P4 | 1,119,344 B short | 10 | 1823.27 | 599.53 |
+| Decode A P4 | 1,119,344 B short | 10 | 1819.91 | 600.64 |
+| Decode A P4 | 2,141,380 B long | 10 | 3481.67 | 600.63 |
+
+All trials matched the reference PCM. The 10-run medians exceed 600 KiB/s
+for Decode A, but not every individual trial necessarily does. The short
+Decode A 10-run session recorded 230 commands with zero failed or
+interrupted commands, 180 Bulk commands, 5,290/5,290 immediate restarts,
+and no PCM transmit-frame wait. The long Decode A 10-run session recorded
+440 commands with zero failed or interrupted commands, 340 Bulk commands,
+21,413,800 Bulk IN bytes across 10,460 chunks, 10,120/10,120 immediate
+restarts, and `frame_wait_count` 0. The long sample is 32 full 64 KiB reads
+plus a 32,768-byte read and an 11,460-byte tail; it validates a full 2 MiB
+sampler request (1,070,690 mono 16-bit frames) plus the remainder. Keep the
+last working UF2, verify both UF2 SHA-256 values before flashing, and avoid
+heavy concurrent USB load.
+
+### Reproduce the Decode A benchmark
+
+Use a backed-up sampler on a dedicated bus, one client, and a resident
+unlinked mono sample with its matching PCM16LE WAV. Run the timed single
+run first and check exact PCM equality, `failed`, `interrupted`,
+`frame_wait_count`, `bulk_bytes` and `immediate_rearms` before continuing.
+Query `last-timing` after the session:
+
+```sh
+python3 tools/bluescsi_akai_passthrough.py "$PORT" --hybrid benchmark 4 "$WAV" \
+  --pcm-in --window-bytes 2097152 --block-bytes 65536 --pipeline 4 --runs 1 --timing
+python3 tools/bluescsi_akai_passthrough.py "$PORT" --hybrid last-timing --json
+```
+
+Only after the single run passes, run 10 trials without `--timing` and read
+the counters for the whole 10-run session immediately afterward:
+
+```sh
+python3 tools/bluescsi_akai_passthrough.py "$PORT" --hybrid benchmark 4 "$WAV" \
+  --pcm-in --window-bytes 2097152 --block-bytes 65536 --pipeline 4 --runs 10
+python3 tools/bluescsi_akai_passthrough.py "$PORT" --hybrid last-timing --json
+```
+
+Stop and reconnect on any transfer error or PCM mismatch. `--fast-read`
+remains the 512 KiB / CP32 / pipeline 2 preset, and uploads still default to
+split control. Do not use an upload to test read support. The CP64 probe
+still checks the bridge only; the 2 MiB window result is specific to this
+S3200XL OS 2.00 setup and does not establish a safe limit for other samplers.
+
+### Earlier CP32 measurements (OS 2.00; model and UF2 revision not recorded)
+1,119,344 PCM bytes, mono 44.1 kHz, slot 4. Median host download time includes
+Bulk setup, polling and exit per window, excluding initial metadata, WAV input
+and comparison. All reads in the table matched the reference.
+
+| Window | CDB | Pipeline | Runs | Median ms | KiB/s |
+|---:|---:|---:|---:|---:|---:|
+| 64 KiB | 32 KiB | 2 | 3 | 2691.48 | 406.14 |
+| 128 KiB | 32 KiB | 2 | 3 | 2286.01 | 478.17 |
+| 256 KiB | 32 KiB | 2 | 3 | 2105.35 | 519.20 |
+| 512 KiB | 32 KiB | 2 | 20 | 2015.89 | 542.25 |
+| 512 KiB | 32 KiB | 4 | 3 | 1997.90 | 547.13 |
+
+These are Python SCP1 reads, not verified upload round trips, Rust timings,
+or repeated disconnect tests. The separate BPSRT comparison stopped on a
+PCM mismatch in a 16 KiB request beginning at frame 57344; cause unknown.
+
+## Compare BPSRT request sizes without uploading (CDC diagnostic)
+
+Use Hybrid firmware and an existing unlinked mono sample with a matching
+PCM16LE WAV (at least 64 KiB of PCM, preferably 1 MiB or more). Replace `0`
+with the resident slot. No `--apply`, firmware rebuild or RAM write is needed.
+
+```sh
+python3 tools/bluescsi_akai_passthrough.py "$PORT" --hybrid benchmark-readback 0 reference.wav --runs 6
+```
+
+Each round rotates the order of 16, 32 and 64 KiB requests. Each request
+contains up to four `OK` + 16 KiB payloads and one `DONE PCM_US` trailer.
+Host time includes transfer and comparison against the WAV; Pico time covers
+PCM SCSI commands only. A mismatch or framing error stops the run. Compare
+median host times and their spread, not just the fastest trial. This measures
+readback, not upload throughput or stack headroom.
+
+The default remains 16 KiB. To try a larger request for a verified upload,
+use `--readback-window-bytes 65536` with the Hybrid upload command above or
+call `plan.set_readback_request_bytes(65_536)?` on a mutable Rust plan before
+`append_split_prepared`. Rust compares one payload at a time with at most
+16 KiB of heap scratch; Pico still uses its two existing 16 KiB windows.
+
 ## Historical direct SCP1 append measurement
 
 The procedure below describes the recorded direct upload, not the

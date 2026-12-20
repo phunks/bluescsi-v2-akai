@@ -44,12 +44,62 @@ for the verified test scope.
 disconnecting SCP1 before successful AKAI mode exit may reset the whole SCSI
 bus, even between CDBs. Do not retry writes automatically.
 
+### Experimental CP64 streaming read (Python and Pico only)
+
+`CP64` extends the PCM **read** size, not the sampler window, DATA OUT,
+ordinary reads or discard diagnostics. A zero-CDB probe with tag `CP64`
+requires `SPR1` byte 11 equal to `0xc0` for support. Zero means unsupported.
+Like `CP32`, it tests the bridge, **not** the sampler or OS. The normal
+`--fast-read` preset still uses CP32.
+
+**No protocol change:** This update makes no CDC or SCP1 protocol change;
+the command and frame definitions below are unchanged. The `CP64` probe
+tests the bridge only, not sampler or OS support. Decode A is an experimental
+Pico-side decode change, not merged into `main` and not included in the
+normal release UF2; it adds no Rust client or app support and leaves the
+default split-control upload path and `--fast-read` preset unchanged. The
+S3200XL OS 2.00 hardware observations and reproduction commands are in the
+[round-trip guide](bluescsi-akai-roundtrip.md#s3200xl-os-200-decode-a-streaming-read-comparison).
+
+* Only a 65,536-byte read uses request flags `0x00c0` (`0x00c1` if
+  conditional on previous GOOD), zero DATA IN and OUT length words and the
+  exact six-byte CDB `0e 00 01 00 00 80`. The high-count bit `0x80` is not
+  a generic length extension. The ordinary PCM flags `0x40`/`0x41` still
+  encode nonzero lengths through 32,768. Split intermediate tails into
+  ordinary reads no larger than 32,768 bytes.
+* `SPD1` framing is unchanged: offsets are byte **starts**, so the last of
+  32 full 2 KiB chunks begins at 63,488. Keep the running total wider than
+  16 bits. No 64 KiB PCM buffer is needed on the Pico.
+* For PCM replies, `SPR1` byte 11 is `0xc0` with a zero IN word only when
+  the actual count is 65,536. Short counts, including zero, use `0x40` and
+  the actual IN word. The full-count marker alone never commits data:
+  require matching tags, contiguous chunks, exact total, zero OUT count,
+  successful transport, GOOD status and command-complete message.
+
+The sampler request is independent of the CDB size. Python `benchmark` and
+`download` accept experimental `--window-bytes 1048576` or `2097152` with
+`--pcm-in`. Each request is capped at the remaining sample length. This does
+not extend upload verification, change `--fast-read`, or detect the target's
+limit. Sampler-window hardware facts and reproduction commands are in
+[window validation](bluescsi-akai-roundtrip.md#experimental-1-mib-and-2-mib-sampler-windows),
+not in this protocol reference.
+
 ### Python compatibility paths
 
 For the Python CLI, `--hybrid list` stays in AKAI text mode. `--hybrid download`
 and `--hybrid benchmark` fetch sample metadata through AKAI text commands
 before switching to SCP1; these commands require target ID 6. Bulk setup,
 readiness polling and teardown are still SCP1 requests.
+
+`--fast-read` on `benchmark` or `download` selects 512 KiB requests, 32 KiB
+streaming CDBs (CP32) and pipeline 2. Confirm this on a matching resident
+sample before `--hybrid upload ... --scp1-readback`. That option uses the
+same streaming settings after LIST and SDAT verification; override the sampler
+window with `--readback-window-bytes`. Text capability checks still run before
+writing, but CP32 is probed **after** the upload and one-way `SCP1BEGIN`.
+Failure leaves the uploaded sample in RAM; no automatic fallback or retry.
+With `--roundtrip-timing`, `SCP1PCMTIME` is queried before switching, outside
+reported durations. `read_pcm_ms` is unavailable and omitted for SCP1 reads.
 
 ### Split-control PCM upload (`SCP1WRITE`)
 
@@ -73,11 +123,10 @@ repeat the host's append checks.
 
 `OK SCP1WRITE-1` means the sampler acknowledged the header and the port has
 switched to SCP1. Send only matching Bulk PCM DATA OUT commands to target 6,
-never raw control CDBs or text.
+never raw control CDBs or text. The final successful `SPR1` signals the
 return to AKAI CDC on the same connection. Wait for it before `SDAT` or
 `BPSRT`/`BPSRW`; these readback commands start in text mode and return raw PCM.
 On failure, close the connection and inspect sampler RAM;
-binary PCM readback. On failure, close the connection and inspect sampler RAM;
 cleanup can reset the SCSI bus. Do not retry automatically.
 Rust's `append_split_prepared_fast()` still verifies transfer completion,
 the sample list and the new header, but skips PCM readback. It uses the same
@@ -88,7 +137,11 @@ the final inventory and pre-existing native stereo headers. A new sample can
 appear before the end of `LIST` (for example, when a deleted sample's position
 is reused). Use `plan.entries()` after verification for final indices, since
 later inserts can shift earlier results. Neither fast path detects corruption
-confined to stored PCM.
+confined to stored PCM without additional readback. For a verified batch,
+use `finish_split_batch_scp1` instead of `verify_split_batch`: it checks the
+inventory and resident stereo headers before a single one-way `SCP1BEGIN`,
+then compares every uploaded channel at its final slot. Close the connection
+before using AKAI text again.
 
 
 The old direct upload path requires `--legacy-direct` and prints a deprecation
@@ -110,12 +163,47 @@ reply differs: `DONE PCM_US <decimal>`. After the successful split upload,
 `SCP1PCMTIME` returns `PCM_US <decimal>` once in AKAI CDC mode. The CLI reads
 that statistic after verification, outside the reported action times.
 
+## Read the last SCP1 session over USB
+
+Enable `InitiatorScsiBridgeTiming=true` in the existing `[SCSI]` section of
+the Hybrid configuration and reboot once. After a transfer, close the port
+(drop DTR), then reconnect in text mode **without** sending `SCP1BEGIN`.
+Send `SCP1LASTTIMING\n`. This read-only query does not select a SCSI target,
+consume the snapshot, or read the SD log. Power loss or reset clears the RAM
+snapshot. The existing `scp1-timing.txt` log is still written when enabled.
+
+```sh
+python3 tools/bluescsi_akai_passthrough.py "$PORT" --hybrid benchmark 4 "$WAV" --pipeline 4 --runs 1
+python3 tools/bluescsi_akai_passthrough.py "$PORT" --hybrid last-timing
+python3 tools/bluescsi_akai_passthrough.py "$PORT" --hybrid last-timing --json
+```
+
+Use a resident mono sample and its matching WAV. A single benchmark session
+aggregates **all** trials and pipeline depths, not just the last trial. Use
+one run and one depth to compare against a single host measurement.
+
+The response is one `SCP1LASTTIMING` line with space-separated decimal
+`key=value` fields. Parse by name, not position. `ERR no-timing` means no
+snapshot is available; `ERR timing-disabled` means timing is disabled.
+
+| Fields | Meaning |
+| --- | --- |
+| `commands`, `failed`, `interrupted`, `in_bytes`, `out_bytes` | Session totals and interruption flag, including non-PCM commands. |
+| `chunks`, `boundaries`, `immediate_rearms` | Streaming PCM IN DMA chunks, internal chunk boundaries and same-poll restarts. |
+| `dma_us`, `decode_us`, `rearm_us` | DMA start to observed completion, chunk processing, and observed completion to next DMA start within a CDB. |
+| `frame_wait_count`, `frame_wait_us` | Waits for a free PCM transmit frame after DMA completion was observed. |
+| `bulk_commands`, `bulk_bytes` | Bulk IN commands and bytes. |
+| `inner_gaps`, `inner_us`, `boundary_gaps`, `boundary_us` | Counts and times between consecutive Bulk IN commands within a batch and across batches, respectively. |
+
+Times are cumulative microseconds. Processing and frame waits can overlap
+the restart interval; do not add all counters to estimate wall time.
+
 ## BlueSCSI firmware version
 
 Send `FWVER\n` while idle. It does not issue any SCSI command and works without a connected sampler, provided AKAI CDC mode is enabled. For example:
 
 ```text
-OK {"firmware_version":"2026.08.18-dev","akai_firmware_version":"0.3.0","akai_patch_id":"0123456789abcdef0123456789abcdef01234567","akai_api_version":1,"bulk_timing":false}
+OK {"firmware_version":"2026.08.18-dev","akai_firmware_version":"0.3.1","akai_patch_id":"0123456789abcdef0123456789abcdef01234567","akai_api_version":1,"bulk_timing":false}
 ```
 
 - `firmware_version` is the upstream `BLUE_FW_VERSION` (`FW_VER_NUM` and `FW_VER_SUFFIX` in `src/BlueSCSI_config.h`), not the sampler OS. This repository pins the upstream source revision in `justfile`.

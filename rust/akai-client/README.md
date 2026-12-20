@@ -74,10 +74,43 @@ still refuses to start if native stereo samples are present.
   `Verifying` progress event still covers post-write metadata checks.
   Use the existing methods without `_fast` when full verification is needed.
 - **Download:** use `Scp1Client::connect` (or `connect_hybrid` on a Hybrid
-  port), then `download_pcm`. This is already the streaming path: it prefers
-  32 KiB per SCSI READ and uses 16 KiB only when 32 KiB support is explicitly
-  absent. It still checks framing, length, and SCSI completion. See
-  [SCP1 streaming reads](#scp1-streaming-reads) for firmware and port settings.
+  port), then `download_pcm`. This is the fast streaming path: it prefers
+  CP64 (64 KiB reads), then CP32 (32 KiB), then CPI1 (16 KiB), and uses 2 MiB
+  sampler request windows with pipeline 4 by default. It still checks framing,
+  length, sentinel replies, and SCSI completion. See
+  [SCP1 streaming reads](#scp1-streaming-reads) for compatibility settings,
+  firmware, and port settings.
+
+### Verify a batch over SCP1
+
+For one or more independent mono channels, keep the port exclusive, retain
+the original PCM slices, and verify them together after the last append:
+
+```rust,ignore
+use bluescsi_akai_client::{AkaiTextClient, PcmReadWindow};
+use std::ops::ControlFlow;
+
+let mut text = AkaiTextClient::connect(&mut port)?;
+let mut plan = text.prepare_split_mono_append()?;
+let sources: &[(&str, &[u8])] = &[("KICK", &kick_pcm), ("SNARE", &snare_pcm)];
+for &(name, pcm) in sources {
+    text.append_split_batch_fast(&mut plan, name, 44100, pcm, |_| ControlFlow::Continue(()))?;
+}
+text.finish_split_batch_scp1(&plan, sources, PcmReadWindow::MiB2)?;
+```
+
+`finish_split_batch_scp1` uses the default CP64/CP32/CPI1 probe order and
+pipeline 4, with the supplied window. Use
+`finish_split_batch_scp1_with_config(plan, sources, Scp1Config::compatibility())`
+for the previous CP32/CPI1, 64 KiB, pipeline-2 behavior.
+
+Pass sources in append order. The finisher validates the final inventory and
+resident stereo headers, then switches **once** and verifies PCM at the final
+slots, including middle insertions. It consumes the text client. The initial
+split checks still require BPSRT capability, but no BPSRT data is requested.
+Confirm streaming support and window size with a read-only test first: failure
+after the switch leaves the samples in RAM, not rolled back. Drop DTR and
+close on success or failure. Never automatically repeat the uploads.
 
 With firmware that supports `SCP1BEGIN` and both `InitiatorAkaiCdcText=true`
 and `InitiatorScsiBridge=true`, each CDC connection starts in AKAI mode.
@@ -282,11 +315,58 @@ fn read_sample(port: &mut (impl Read + Write), slot: u8, frames: u32) -> io::Res
 ```
 
 Pass frame offsets and counts from the sample inventory, not byte offsets.
-`connect` uses USB-only probes to choose 32 KiB or 16 KiB streaming READs.
-It does not fall back to the text/binary transport or ordinary SCP1 reads.
-`download_pcm` returns raw signed 16-bit little-endian PCM (no WAV header)
-only after validating every chunk and final reply and leaving Bulk mode.
-Do not reuse a failed session or automatically retry.
+The fast defaults are:
+
+- **Streaming capability probes:** `CP64` (64 KiB full-count reads), then
+  `CP32` (32 KiB), then `CPI1` (16 KiB). A probe is skipped only after a valid
+  explicit unsupported reply (zero flags). A malformed probe reply is an
+  error and is never treated as unsupported.
+- **Sampler request window:** 2 MiB (`PcmReadWindow::MiB2`).
+- **Read pipeline:** 4 CDBs per exchange (`PcmReadPipeline::Four`).
+
+Use `set_pcm_read_window` or `set_pcm_read_pipeline` before `download_pcm` or
+`verify_pcm(slot, frame_offset, expected_pcm)` to adjust a setting individually.
+Windows are 64, 128, 256 and 512 KiB, 1 MiB, or 2 MiB; pipeline depths are
+1, 2, or 4. `verify_pcm` compares against a PCM slice with at most one window
+of scratch (2 MiB by default; 16 KiB for buffered fallback).
+
+For the previous behavior (CP32 then CPI1 probes, 64 KiB window, pipeline 2),
+select the compatibility policy **before connecting**:
+
+```rust,ignore
+use bluescsi_akai_client::{Scp1Client, Scp1Config};
+
+let mut sampler =
+    Scp1Client::connect_with_config(&mut port, 6, Scp1Config::compatibility())?;
+```
+
+Individual pre-connection settings use the same config type; `connect_hybrid_with_config`,
+`connect_session_with_config`, `connect_hybrid_session_with_config`,
+`connect_metadata_with_config`, and `connect_hybrid_metadata_with_config` are
+also available. On a metadata-only connection, `set_pcm_read_config` can replace
+the policy before `enable_pcm`; after negotiation, change only the window and
+pipeline setters. The selected protocol, window and pipeline survive
+`base_capabilities` and `resume_session`/`resume_metadata`.
+
+`connect` and `connect_hybrid` use USB-only probes and do not fall back to the
+text/binary transport or ordinary SCP1 reads. Session negotiation still uses
+buffered PCM only when every configured streaming probe returns an explicit
+negative reply; buffered fallback keeps its 16 KiB window, 4 KiB blocks and
+sequential reads. `download_pcm` returns raw signed 16-bit little-endian PCM
+(no WAV header) only after validating every SPD1 chunk, tag, offset, sentinel
+or short final SPR1, status, message and Bulk exit. Do not reuse a failed
+session or automatically retry.
+
+Compatibility scope: existing connect/read method signatures and
+`PcmReadWindow` variants retain their meaning; the default behavior of
+`connect`/`connect_hybrid`/`connect_session`/`connect_hybrid_session` and
+`finish_split_batch_scp1` is now the fast policy above. `PcmReadWindow` adds
+`MiB1`/`MiB2`, and `PcmReadPipeline`, `PcmReadProtocol`, `Scp1Config` are new
+public types. The CDC text `BPSRT` upload-verification path and its 16 KiB
+payload framing are unchanged. The bridge cannot probe the sampler's maximum
+window; using 2 MiB on a particular sampler remains a hardware-specific choice.
+See the
+[read-only comparison](../../docs/bluescsi-akai-roundtrip.md#fast-scp1-streaming-readback-read-only).
 
 ## Deprecated direct SCP1 uploads
 
@@ -336,13 +416,13 @@ cancellation. Close the connection on failure; never resend automatically.
 This operation is for unpaired mono samples, not for completing a stereo pair.
 
 `connect_session()` negotiates base and PCM capabilities for an already-open
-SCP1 port. Buffered PCM is selected only when both streaming probes return
-explicit negative replies, not after an I/O or transfer error. To avoid PCM
-probes before the user confirms a trim, start with `connect_metadata()` and
-call `enable_pcm()` on the same client only when needed. For Hybrid,
-`switch_to_scp1()` performs only the mode switch; `connect_hybrid_session()`
-combines that switch with session negotiation. Legacy constructors retain
-their original streaming requirements.
+SCP1 port. Buffered PCM is selected only when every configured streaming probe
+returns an explicit negative reply, not after an I/O or transfer error. To
+avoid PCM probes before the user confirms a trim, start with
+`connect_metadata()` and call `enable_pcm()` on the same client only when
+needed. For Hybrid, `switch_to_scp1()` performs only the mode switch;
+`connect_hybrid_session()` combines that switch with session negotiation.
+Legacy constructors retain their original streaming requirements.
 
 ## Deprecated direct SCP1 stereo channel appends
 
@@ -375,9 +455,12 @@ and do not retry or delete automatically on a partial failure.
 ## Test coverage
 
 Run `cargo test --locked` from this crate. The tests use a mock CDC stream and
-cover capability negotiation, fragmented I/O, dependent 16/32 KiB READs, frame
-offsets, the three-byte readiness count, short final windows, malformed chunks,
-failed final status or Bulk exit, disconnects and timeouts. Append coverage
+cover capability negotiation (including strict CP64/CP32/CPI1 probe handling),
+fragmented I/O, dependent 16/32/64 KiB READs, CP64 full-count sentinel and
+short final replies, 2 MiB windows and pipeline boundaries, compatibility
+configuration and session resume, frame offsets, the three-byte readiness
+count, short final windows, malformed chunks, failed final status or Bulk
+exit, disconnects and timeouts. Append coverage
 includes slot/name/capacity guards, waiting for the header ACK before sending PCM,
 64 KiB DATA OUT count encoding, a large multi-window round trip, and rejection
 of corrupted readback including its final sample.
@@ -385,6 +468,6 @@ Metadata tests cover both transports, vacant slots, fragmented I/O, malformed
 and truncated replies, and explicit unsupported capabilities.
 
 This is API coverage, not a port of every Python CLI test. The Rust API does not
-expose USB-only and discard diagnostics, arbitrary CDBs, manual depths/windows,
-or CLI benchmark output; those remain in the Python suite. Mock tests do not
+expose USB-only and discard diagnostics, arbitrary CDBs, or CLI benchmark
+output; those remain in the Python suite. Mock tests do not
 measure throughput or confirm Rust client behavior on a physical sampler.

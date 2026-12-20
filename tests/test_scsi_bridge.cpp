@@ -71,6 +71,8 @@ static std::vector<std::string> summaries;
 // its hardware transfer and the body transfer's automatic ZLP are distinct.
 static bool usbInMock, usbInFlushBlocked, usbInBusy, usbInZlp, usbInReject;
 static uint8_t *usbInBuffer;
+static const uint8_t *usbInLease;
+static unsigned usbInLeaseBytes;
 static unsigned usbInExpectedOffset;
 static std::vector<uint8_t> usbInFifo;
 
@@ -118,7 +120,20 @@ static Scp1UsbOutHistory usbHistory;
 static bool scp1UsbOutAt(uint32_t pos, Scp1UsbOutSample &sample) { return usbHistory.lookup(pos, sample); }
 static void scp1ResetUsbOut() { usbHistory.reset(); }
 #endif
-static void appendTiming(const char *line) { assert(!connected && !dmaActive); summaries.emplace_back(line); }
+static void appendTiming(const char *line)
+{
+    assert(!connected && !dmaActive);
+#ifdef SCP1_USB_IN_SLOTS_DIRECT
+    if (usbInLease)
+    {
+        const auto begin = reinterpret_cast<uintptr_t>(line);
+        const auto end = begin + strlen(line) + 1;
+        const auto leaseBegin = reinterpret_cast<uintptr_t>(usbInLease);
+        assert(end <= leaseBegin || begin >= leaseBegin + usbInLeaseBytes);
+    }
+#endif
+    summaries.emplace_back(line);
+}
 static bool tud_cdc_connected() { return connected; }
 #ifdef SCP1_USB_RX_SKIP_EMPTY_READ
 static unsigned tud_cdc_available() { return rx.size(); }
@@ -265,6 +280,9 @@ static int scsiHostPhyFinishDataIn(uint32_t *, uint8_t *dst)
     }
     receivedData += count;
     assert(receivedData <= dmaReadTotal);
+#ifdef SCP1_PCM_STREAM_IN
+    if (dst && pcmStreamFixture) extraUs += 3;
+#endif
     if (receivedData == dmaReadTotal) phase = STATUS;
     return count;
 }
@@ -501,9 +519,88 @@ static void testBulkInTiming()
     connected = true;
 }
 
+static void testLastTimingSnapshot()
+{
+    scp1LastTiming = {};
+    assert(!scp1LastTiming.valid);
+    alignas(4) uint8_t storage[ScsiBridge::bufferSize];
+    ScsiBridge timed(storage, false, appendTiming);
+    const auto poll = [&](unsigned n) { for (unsigned i = 0; i < n; ++i) { ++now; timed.poll(7); } };
+    const unsigned previousRxLimit = rxLimit;
+    rxLimit = 4096;
+    txLimit = 512;
+    request(1, 0x0e, 3);
+    request(2, 0x0e, 3, 0, false, true);
+    request(3, 0x0e, 3, 0, true, true);
+    request(4, 0x0e, 3, 0, false, true);
+    poll(60);
+    assert(!scp1LastTiming.valid);
+    connected = false;
+    ++now;
+    timed.poll(7);
+    assert(scp1LastTiming.valid && scp1LastTiming.commands == 4 && scp1LastTiming.failed == 0);
+    assert(scp1LastTiming.interrupted == 0 && scp1LastTiming.inBytes == 12 && scp1LastTiming.outBytes == 0);
+    assert(scp1LastTiming.bulkCommands == 3 && scp1LastTiming.bulkBytes == 9);
+    assert(scp1LastTiming.innerGaps == 1 && scp1LastTiming.boundaryGaps == 1);
+    assert(scp1LastTiming.innerUs > 0 && scp1LastTiming.boundaryUs > 0);
+
+    char line[512], again[512];
+    const int length = scp1FormatLastTiming(line, sizeof(line));
+    assert(length > 0 && unsigned(length) == strlen(line));
+    assert(strstr(line, "SCP1LASTTIMING commands=4 failed=0 interrupted=0 in_bytes=12 out_bytes=0 ") == line);
+    for (const char *field : {"chunks=", "boundaries=", "dma_us=", "decode_us=", "rearm_us=",
+                              "frame_wait_us=", "frame_wait_count=", "immediate_rearms=",
+                              "bulk_commands=3 ", "bulk_bytes=9 ", "inner_gaps=1 ", "inner_us=",
+                              "boundary_gaps=1 ", "boundary_us="})
+        assert(strstr(line, field));
+    assert(scp1FormatLastTiming(again, sizeof(again)) == length && strcmp(line, again) == 0);
+    assert(scp1LastTiming.valid && scp1LastTiming.commands == 4);
+
+    // An empty connection and a timing-disabled session must not replace the snapshot.
+    connected = true;
+    ++now;
+    timed.poll(7);
+    connected = false;
+    ++now;
+    timed.poll(7);
+    assert(scp1LastTiming.valid && scp1LastTiming.commands == 4 && scp1LastTiming.bulkBytes == 9);
+    connected = true;
+    ScsiBridge untimed(storage, false);
+    tx.clear();
+    rx.clear();
+    request(5, 0x0e, 3);
+    for (unsigned i = 0; i < 40; ++i) { ++now; untimed.poll(7); }
+    connected = false;
+    ++now;
+    untimed.poll(7);
+    assert(scp1LastTiming.valid && scp1LastTiming.commands == 4 && scp1LastTiming.bulkBytes == 9);
+
+    // A real interrupted session replaces it with failure and interruption flags.
+    connected = true;
+    tx.clear();
+    rx.clear();
+    stopAfterSelection = true;
+    request(6, 0);
+    for (unsigned i = 0; i < 2; ++i) { ++now; timed.poll(7); }
+    connected = false;
+    ++now;
+    timed.poll(7);
+    stopAfterSelection = false;
+    assert(scp1LastTiming.valid && scp1LastTiming.commands == 1 && scp1LastTiming.failed == 1);
+    assert(scp1LastTiming.interrupted == 1 && scp1LastTiming.inBytes == 0);
+    connected = true;
+    tx.clear();
+    rx.clear();
+    summaries.clear();
+    now = selections = resets = 0;
+    rxLimit = previousRxLimit;
+    txLimit = 2;
+}
+
 int main()
 {
     testBulkInTiming();
+    testLastTimingSnapshot();
     for (const unsigned scenario : {0u, 1u, 2u, 3u, 4u})
     {
         alignas(4) uint8_t storage[ScsiBridge::bufferSize];
@@ -586,7 +683,7 @@ int main()
         request(1, 0x0e, 8192, 0, false, true, 64);
         request(2, 0x0e, 8192, 0, true, true, 64);
         poll(25);
-        assert(dmaStarts == 2 && !dmaActive && tx.empty());
+        assert(dmaStarts == 3 && dmaActive && tx.empty());
         txLimit = 31;
         poll(1500);
         assert(sawUsbDuringDma && dmaStarts == 8 && selections == 2);
@@ -667,11 +764,69 @@ int main()
         connected = false;
         poll(1);
         assert(!dmaActive && tx.empty() && dmaCancels == 1 && summaries.empty());
-        selections = dmaStarts = dmaCancels = now = resets = 0;
+        selections = dmaStarts = dmaCancels = now = resets = extraUs = 0;
         dmaReadTotal = 64;
         txLimit = 2;
         pcmStreamFixture = false;
         connected = true;
+
+        // Low-load boundary timing and overlap: decoding the first chunk
+        // rearms the next raw DMA in the same poll, before USB work. The raw
+        // scratch can then wait for a free PCM frame while USB drains.
+        ScsiBridge timed(storage, true, appendTiming);
+        pcmStreamFixture = true;
+        tx.clear();
+        summaries.clear();
+        rx.clear();
+        txLimit = 0;
+        dmaDone = true;
+        dmaReadTotal = 6144;
+        request(11, 0x0e, 6144, 0, false, true, 64);
+        const auto pollTimed = [&](unsigned n) { for (unsigned i = 0; i < n; ++i) { ++now; timed.poll(7); } };
+        while (dmaStarts < 1) { ++now; timed.poll(7); assert(tx.empty()); }
+        assert(dmaStarts == 1);
+        ++now;
+        timed.poll(7);
+        assert(dmaStarts == 2 && dmaActive && tx.empty());
+        txLimit = 16;
+        ++now;
+        timed.poll(7);
+        assert(dmaStarts == 3 && dmaActive && sawUsbDuringDma && tx.size() == 32);
+        txLimit = 0;
+        pollTimed(5);
+        connected = false;
+        ++now;
+        timed.poll(7);
+        assert(summaries.size() == 2);
+        assert(summaries[0].find("SCP1 commands=1 failed=1 interrupted=1") == 0);
+        unsigned long chunks = 0, boundaries = 0, dmaUs = 0, decodeUs = 0, rearmUs = 0,
+                      waitUs = 0, waitCount = 0, immediate = 0;
+        assert(sscanf(summaries[1].c_str(),
+                      "SCP1 PCM IN chunks=%lu boundaries=%lu dma_us=%lu decode_us=%lu rearm_us=%lu "
+                      "frame_wait_us=%lu frame_wait_count=%lu immediate_rearms=%lu",
+                      &chunks, &boundaries, &dmaUs, &decodeUs, &rearmUs,
+                      &waitUs, &waitCount, &immediate) == 8);
+        assert(chunks == 2 && boundaries == 2 && dmaUs > 0 && decodeUs == 6 && rearmUs == 6);
+        assert(waitUs > 0 && waitCount == 1 && immediate == 2);
+        assert(scp1LastTiming.valid && scp1LastTiming.commands == 1 && scp1LastTiming.failed == 1 &&
+               scp1LastTiming.interrupted == 1);
+        assert(scp1LastTiming.chunks == chunks && scp1LastTiming.boundaries == boundaries &&
+               scp1LastTiming.dmaUs == dmaUs && scp1LastTiming.decodeUs == decodeUs &&
+               scp1LastTiming.rearmUs == rearmUs && scp1LastTiming.frameWaitUs == waitUs &&
+               scp1LastTiming.frameWaitCount == waitCount && scp1LastTiming.immediateRearms == immediate);
+#ifndef SCP1_DISCARD_RAW_SLOTS
+        assert(dmaCancels == 1);
+#endif
+        connected = true;
+        tx.clear();
+        summaries.clear();
+        rx.clear();
+        selections = dmaStarts = dmaCancels = now = resets = extraUs = 0;
+        dmaReadTotal = 64;
+        dmaDone = false;
+        txLimit = 2;
+        pcmStreamFixture = false;
+        phase = BUS_FREE;
     }
 #endif
 #ifdef SCP1_USB_IN_SLOTS_TEST
@@ -782,12 +937,67 @@ int main()
         tx.clear();
         txLimit = 2;
     }
+#ifdef SCP1_USB_IN_SLOTS_DIRECT
+    {
+        alignas(4) uint8_t storage[ScsiBridge::bufferSize];
+        ScsiBridge usbIn(storage, false, appendTiming);
+        const auto poll = [&](unsigned n) { for (unsigned i = 0; i < n; ++i) { ++now; usbIn.poll(7); } };
+        const auto send = [&](uint8_t flags) {
+            const uint8_t frame[] = {'S','C','P','1','U','T','X','1',0,0,0,0,0,0,0,flags};
+            rx.insert(rx.end(), frame, frame + sizeof(frame));
+        };
+        const uint8_t header[] = {'S','P','R','1','U','T','X','1',0,255,255,64,0,0,0,0};
+        summaries.clear();
+        tx.clear();
+        usbInExpectedOffset = 0;
+        txLimit = 64;
+        request(1, 0x0e, 3);
+        poll(50);
+        assert(tx.size() == 16 + 3 && !dmaActive);
+        tx.clear();
+
+        // A timing summary written after DTR drops must not overwrite the
+        // buffer still owned by a pending direct CDC IN transfer.
+        usbInMock = true;
+        txLimit = 0;
+        send(0x40);
+        poll(20);
+        assert(tx.empty() && !usbInBusy && !usbInBuffer);
+        txLimit = sizeof(header);
+        poll(20);
+        assert(tx == std::vector<uint8_t>(header, header + sizeof(header)) && usbInBusy && !usbInBuffer);
+        usbInBusy = false;
+        poll(20);
+        assert(usbInBusy && usbInBuffer);
+        usbInLease = usbInBuffer;
+        usbInLeaseBytes = 2048;
+        connected = false;
+        poll(1);
+        assert(summaries.size() == 1);
+        assert(summaries.back().find("SCP1 commands=1 failed=0 interrupted=1 in_bytes=3 out_bytes=0 pio_bytes=0") == 0);
+        assert(usbInBuffer == usbInLease);
+        completeUsbInBody(true);
+        usbInLease = nullptr;
+        usbInLeaseBytes = 0;
+        usbInBusy = usbInZlp = false;
+        usbInExpectedOffset = 0;
+        usbInMock = false;
+        connected = true;
+        tx.clear();
+        summaries.clear();
+        txLimit = 2;
+        selections = dmaStarts = resets = now = 0;
+    }
+#endif
 #endif
 #ifdef SCP1_WIDE_DATA_IN
     {
         alignas(4) uint8_t diagnosticStorage[ScsiBridge::bufferSize];
         ScsiBridge diagnostic(diagnosticStorage, true, appendTiming);
         const auto poll = [&](unsigned n) { for (unsigned i = 0; i < n; ++i) { ++now; diagnostic.poll(7); } };
+#ifdef SCP1_DISCARD_RAW_SLOTS
+        rawFrames.clear();
+#endif
         txLimit = 512;
         const uint8_t caps[] = {'S','C','P','1','C','A','P','1',0,0,0,0,0,0,0,0};
         rx.insert(rx.end(), caps, caps + sizeof(caps));

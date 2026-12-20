@@ -3727,21 +3727,22 @@ index 0000000000000000000000000000000000000000..ac09466065922a39b3f58b6ac925f057
 \ No newline at end of file
 diff --git a/src/BlueSCSI_akai_serial.h b/src/BlueSCSI_akai_serial.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..4b18d0ea5fb42d8a2259dbc8a9c9df368a5bd8a8
+index 0000000000000000000000000000000000000000..e820ae951f22cad66ee398fe78d031c509cc9658
 --- /dev/null
 +++ b/src/BlueSCSI_akai_serial.h
-@@ -0,0 +1,1592 @@
+@@ -0,0 +1,1611 @@
 +/// @file
 +/// @brief USB CDC command dispatch and SDS upload state for the AKAI initiator.
 +#pragma once
 +
 +#include "BlueSCSI_akai_name.h"
++#include "BlueSCSI_scp1_last_timing.h"
 +
 +namespace {
 +constexpr int akaiTarget = 6;        ///< Fixed SCSI ID of the AKAI sampler, not the initiator.
 +constexpr size_t akaiMaxReply = 4096; ///< Reply budget in bytes before CDC hex encoding and framing.
 +constexpr unsigned akaiFirmwareApiVersion = 1; ///< Version of the FWVER response schema.
-+constexpr char akaiFirmwareVersion[] = "0.3.0"; ///< Release version of this AKAI firmware patch.
++constexpr char akaiFirmwareVersion[] = "0.3.1"; ///< Release version of this AKAI firmware patch.
 +
 +// Set only during a pipelined transfer. The callback services CDC, never SCSI.
 +void (*akaiBulkService)(void *) = nullptr;
@@ -4183,6 +4184,7 @@ index 0000000000000000000000000000000000000000..4b18d0ea5fb42d8a2259dbc8a9c9df36
 +/// @param disconnected True if the caller observed a disconnect since the previous poll.
 +/// @param[in,out] preparedPcm Optional pending PCM byte count for the legacy prepared-write handoff.
 +/// @param[in,out] preparedPcmUs Optional completed prepared-write timing; UINT32_MAX means unavailable.
++/// @param scsiBridgeTiming Enable the read-only SCP1LASTTIMING snapshot query.
 +/// @note HWCAPS identifies firmware support only. HWSTAT reuses the read-only RSTAT exchange and does not probe boards.
 +/// @pre Call only from the outer initiator loop, never from platform_poll().
 +void akaiSerialPoll(int initiatorId, bool uploadEnabled, bool keygroupWriteEnabled, bool sampleDeleteEnabled,
@@ -4191,7 +4193,8 @@ index 0000000000000000000000000000000000000000..4b18d0ea5fb42d8a2259dbc8a9c9df36
 +                    bool keygroupAddEnabled, bool keygroupDeleteEnabled, bool sampleRenameEnabled, bool multiWriteEnabled,
 +                    bool multiRoutingEnabled, bool stereoPointersEnabled, bool globalWriteEnabled, bool multiAssignEnabled,
 +                    char *streamScratch, bool *switchToScp1 = nullptr, bool disconnected = false,
-+                    unsigned *preparedPcm = nullptr, uint32_t *preparedPcmUs = nullptr)
++                    unsigned *preparedPcm = nullptr, uint32_t *preparedPcmUs = nullptr,
++                    bool scsiBridgeTiming = false)
 +{
 +    static bool switchAfterReply = false;
 +    static bool hybridConnected = false;
@@ -4486,6 +4489,7 @@ index 0000000000000000000000000000000000000000..4b18d0ea5fb42d8a2259dbc8a9c9df36
 +        const bool cdbRead = !overflow && lineLen >= 4 && memcmp(line, "CDB ", 4) == 0;
 +        const size_t cdbHexLen = cdbRead ? lineLen - 4 : 0;
 +        const bool beginScp1 = switchToScp1 && !overflow && lineLen == 9 && memcmp(line, "SCP1BEGIN", 9) == 0;
++        const bool lastTiming = !overflow && lineLen == 14 && memcmp(line, "SCP1LASTTIMING", 14) == 0;
 +        const bool prepareCaps = preparedPcm && !overflow && lineLen == 13 && !memcmp(line, "SCP1WRITECAPS", 13);
 +        const bool pcmTime = preparedPcmUs && !overflow && lineLen == 11 && !memcmp(line, "SCP1PCMTIME", 11);
 +        const bool preparePcm = preparedPcm && switchToScp1 && !overflow && lineLen == 46 &&
@@ -4497,6 +4501,21 @@ index 0000000000000000000000000000000000000000..4b18d0ea5fb42d8a2259dbc8a9c9df36
 +        if (retiredPanelWrite)
 +        {
 +            length = snprintf(response, sizeof(response), "ERR unsupported-panel-write\n");
++            return;
++        }
++        if (lastTiming)
++        {
++            if (!scsiBridgeTiming)
++                length = snprintf(response, sizeof(response), "ERR timing-disabled\n");
++            else if (!scp1LastTiming.valid)
++                length = snprintf(response, sizeof(response), "ERR no-timing\n");
++            else
++            {
++                const int n = scp1FormatLastTiming(response, sizeof(response));
++                length = n > 0 && size_t(n) < sizeof(response) ? size_t(n) : 0;
++                if (!length)
++                    length = snprintf(response, sizeof(response), "ERR no-timing\n");
++            }
 +            return;
 +        }
 +        if (beginScp1 || preparePcm || prepareCaps || pcmTime)
@@ -5557,7 +5576,7 @@ index 0000000000000000000000000000000000000000..4566ddef8ce7fa73737e9490b7d2fc9f
 +}
 \ No newline at end of file
 diff --git a/src/BlueSCSI_initiator.cpp b/src/BlueSCSI_initiator.cpp
-index ce196b1faf62e3b3ac818f444ab0674a867b97a1..df18ff383ce88b34870ab9705f19d5fa2b0caf73 100644
+index ce196b1faf62e3b3ac818f444ab0674a867b97a1..a613739e662da3b17bd836096630ac574ac07d00 100644
 --- a/src/BlueSCSI_initiator.cpp
 +++ b/src/BlueSCSI_initiator.cpp
 @@ -68,9 +68,232 @@ bool scsiInitiatorReadCapacity(int target_id, uint32_t *sectorcount, uint32_t *s
@@ -5931,7 +5950,7 @@ index ce196b1faf62e3b3ac818f444ab0674a867b97a1..df18ff383ce88b34870ab9705f19d5fa
 +                       g_akai_multi_routing, g_akai_stereo_pointers, g_akai_global_write, g_akai_multi_assign,
 +                       streamScratch, hybrid ? &scp1Session : nullptr, disconnected,
 +                       hybrid && g_scsi_bridge_pio && scsiHostPhyDataOutSupported() ? &preparedPcm : nullptr,
-+                       hybrid ? &preparedPcmUs : nullptr);
++                       hybrid ? &preparedPcmUs : nullptr, g_scsi_bridge_timing);
 +        return;
 +    }
 +
@@ -6123,15 +6142,67 @@ index fdf36e5c9ff6d02e01121e907c2bbcac984e9701..a15cc85ea8da39d74cdd9882138c0b44
  
  // Detect support of read10 commands.
  // Returns true if supported.
+diff --git a/src/BlueSCSI_scp1_last_timing.h b/src/BlueSCSI_scp1_last_timing.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..53890f4d1bc6fa5ee5cb27be80a5127318ca4813
+--- /dev/null
++++ b/src/BlueSCSI_scp1_last_timing.h
+@@ -0,0 +1,44 @@
++/// @file
++/// @brief Fixed-RAM snapshot of the most recent timed SCP1 session.
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++
++namespace {
++/// @brief Counters retained after DTR drop; fixed size and zero-initialized on boot.
++struct Scp1LastTiming
++{
++    uint32_t commands, failed, interrupted, inBytes, outBytes;
++    uint32_t chunks, boundaries, dmaUs, decodeUs, rearmUs;
++    uint32_t frameWaitUs, frameWaitCount, immediateRearms;
++    uint32_t bulkCommands, bulkBytes, innerGaps, innerUs, boundaryGaps, boundaryUs;
++    bool valid;
++};
++
++Scp1LastTiming scp1LastTiming{};
++
++/// @brief Format the retained snapshot as one text-protocol reply line.
++/// @param out Destination buffer.
++/// @param capacity Destination capacity in bytes.
++/// @return snprintf result.
++int scp1FormatLastTiming(char *out, size_t capacity)
++{
++    const auto &t = scp1LastTiming;
++    return snprintf(out, capacity,
++        "SCP1LASTTIMING commands=%lu failed=%lu interrupted=%lu in_bytes=%lu out_bytes=%lu "
++        "chunks=%lu boundaries=%lu dma_us=%lu decode_us=%lu rearm_us=%lu "
++        "frame_wait_us=%lu frame_wait_count=%lu immediate_rearms=%lu "
++        "bulk_commands=%lu bulk_bytes=%lu inner_gaps=%lu inner_us=%lu "
++        "boundary_gaps=%lu boundary_us=%lu\n",
++        (unsigned long)t.commands, (unsigned long)t.failed, (unsigned long)t.interrupted,
++        (unsigned long)t.inBytes, (unsigned long)t.outBytes,
++        (unsigned long)t.chunks, (unsigned long)t.boundaries, (unsigned long)t.dmaUs,
++        (unsigned long)t.decodeUs, (unsigned long)t.rearmUs,
++        (unsigned long)t.frameWaitUs, (unsigned long)t.frameWaitCount,
++        (unsigned long)t.immediateRearms, (unsigned long)t.bulkCommands,
++        (unsigned long)t.bulkBytes, (unsigned long)t.innerGaps, (unsigned long)t.innerUs,
++        (unsigned long)t.boundaryGaps, (unsigned long)t.boundaryUs);
++}
++}
 diff --git a/src/BlueSCSI_scsi_bridge.h b/src/BlueSCSI_scsi_bridge.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1ee52dcdc5
+index 0000000000000000000000000000000000000000..4dacb75b15780ed4201692a40fa0f64a0c9379b4
 --- /dev/null
 +++ b/src/BlueSCSI_scsi_bridge.h
-@@ -0,0 +1,1674 @@
+@@ -0,0 +1,1890 @@
 +/// @file
 +/// @brief Queued CDC transport for narrow SCSI commands without disconnect.
 +#pragma once
++
++#include "BlueSCSI_scp1_last_timing.h"
 +
 +namespace {
 +/// @brief Run binary SCP1 requests over USB CDC as a SCSI initiator.
@@ -6205,12 +6276,21 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +    bool preparedDone = false;
 +    bool dataInActive = false;
 +    bool dataOutActive = false;
++#ifdef SCP1_PCM_STREAM_IN
++    // The DMA may finish into raw scratch before a verified PCM frame is free.
++    bool dataInDone = false;
++    uint32_t dataInDoneAt = 0;
++    bool pcmBoundaryPending = false;
++    uint32_t pcmBoundaryAt = 0;
++    bool pcmWaitActive = false;
++    uint32_t pcmWaitAt = 0;
++#endif
 +    uint32_t *dmaScratch;
 +#if defined(SCP1_USB_IN_SLOTS_TEST) || defined(SCP1_DISCARD_RAW_PCM) || defined(SCP1_PCM_STREAM_IN)
 +    uint8_t *pcmFrames() const { return storageBase + slotBytes + 3 + dmaInBytes * sizeof(uint32_t); }
 +#endif
 +#ifdef SCP1_PCM_STREAM_IN
-+    static constexpr unsigned pcmInFlag = 64, maxPcmInBytes = 32768;
++    static constexpr unsigned pcmInFlag = 64, pcmFullFlag = 0x80, maxPcmInBytes = 32768, fullPcmInBytes = 65536;
 +    struct {
 +        // Ownership survives SCSI completion until the frame enters the CDC FIFO.
 +        struct Frame { uint8_t header[headerSize]; unsigned sent, size; const Slot *owner; } frames[2];
@@ -6220,10 +6300,33 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +    bool pcmFramesFull() const { return pcmIn.count == 2; }
 +    unsigned pcmWriteIndex() const { return (pcmIn.head + pcmIn.count) & 1; }
 +
++    void startPcmWait()
++    {
++        if (!appendTiming || pcmWaitActive) return;
++        pcmWaitActive = true;
++        pcmWaitAt = time_us_32();
++    }
++
++    void finishPcmWait()
++    {
++        if (!pcmWaitActive) return;
++        if (appendTiming)
++        {
++            timing.pcmInFrameWaitUs += time_us_32() - pcmWaitAt;
++            ++timing.pcmInFrameWaitCount;
++        }
++        pcmWaitActive = false;
++    }
++
 +    bool isPcmProbe(const Slot &s) const
 +    {
 +        return !s.request[9] && dmaScratch &&
 +               (!memcmp(s.request + 4, "CPI1", 4) || !memcmp(s.request + 4, "CP32", 4));
++    }
++
++    bool isPcm64Probe(const Slot &s) const
++    {
++        return !s.request[9] && dmaScratch && !memcmp(s.request + 4, "CP64", 4);
 +    }
 +
 +    void queuePcm(const Slot &s, unsigned index, unsigned count)
@@ -6255,11 +6358,13 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +        if (frame.sent >= headerSize)
 +            frame.sent += tud_cdc_write(pcmFrames() + pcmIn.head * dmaInBytes + frame.sent - headerSize,
 +                                        frame.size + headerSize - frame.sent);
-+        if (active && !dataInActive && wasFull && frame.sent != before) lastProgress = platform_millis();
++        if (active && wasFull && frame.sent != before && (!dataInActive || dataInDone))
++            lastProgress = platform_millis();
 +        if (frame.sent == headerSize + frame.size)
 +        {
 +            pcmIn.head ^= 1;
 +            --pcmIn.count;
++            if (!pcmFramesFull()) finishPcmWait();
 +        }
 +        tud_cdc_write_flush();
 +    }
@@ -6409,6 +6514,11 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +        uint32_t chainBlocks = 0, chainRestarts = 0, chainPrepareUs = 0;
 +        uint32_t chainGapUs = 0, chainRxWaitUs = 0;
 +#endif
++#ifdef SCP1_PCM_STREAM_IN
++        uint32_t pcmInChunks = 0, pcmInBoundaries = 0, pcmInImmediateRearms = 0;
++        uint32_t pcmInDmaUs = 0, pcmInDecodeUs = 0, pcmInRearmUs = 0;
++        uint32_t pcmInFrameWaitUs = 0, pcmInFrameWaitCount = 0;
++#endif
 +    } timing;
 +    struct BulkInTiming
 +    {
@@ -6425,10 +6535,30 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +    } discardPhases{};
 +
 +    // Akai Bulk PCM read: six-byte 0x0e CDB, Bulk bit set, DATA IN only.
++    static bool isPcmFull(const Slot &s)
++    {
++#ifdef SCP1_PCM_STREAM_IN
++        return s.pcmIn && !get16(s.request + 10) &&
++               (get16(s.request + 14) & ~1u) == (pcmInFlag | pcmFullFlag);
++#else
++        (void)s;
++        return false;
++#endif
++    }
++
++    static unsigned expectedIn(const Slot &s)
++    {
++#ifdef SCP1_PCM_STREAM_IN
++        if (isPcmFull(s)) return fullPcmInBytes;
++#endif
++        return get16(s.request + 10);
++    }
++
 +    static bool isBulkIn(const Slot &s)
 +    {
 +        const auto *cdb = s.request + headerSize;
-+        return s.request[9] == 6 && get16(s.request + 10) && !outSize(s) && cdb[0] == 0x0e && cdb[5] == 0x80;
++        return s.request[9] == 6 && (get16(s.request + 10) || isPcmFull(s)) && !outSize(s) &&
++               cdb[0] == 0x0e && cdb[5] == 0x80;
 +    }
 +
 +#ifdef SCP1_USB_RX_TIMING
@@ -6599,15 +6729,47 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +    }
 +#endif
 +
++    void saveLastTiming(bool interrupted)
++    {
++        auto &last = scp1LastTiming;
++        last = {};
++        last.commands = timing.commands;
++        last.failed = timing.failed;
++        last.interrupted = interrupted ? 1 : 0;
++        last.inBytes = timing.in;
++        last.outBytes = timing.out;
++#ifdef SCP1_PCM_STREAM_IN
++        last.chunks = timing.pcmInChunks;
++        last.boundaries = timing.pcmInBoundaries;
++        last.dmaUs = timing.pcmInDmaUs;
++        last.decodeUs = timing.pcmInDecodeUs;
++        last.rearmUs = timing.pcmInRearmUs;
++        last.frameWaitUs = timing.pcmInFrameWaitUs;
++        last.frameWaitCount = timing.pcmInFrameWaitCount;
++        last.immediateRearms = timing.pcmInImmediateRearms;
++#endif
++        last.bulkCommands = bulkInTiming.commands;
++        last.bulkBytes = bulkInTiming.bytes;
++        last.innerGaps = bulkInTiming.innerGaps;
++        last.innerUs = bulkInTiming.innerUs;
++        last.boundaryGaps = bulkInTiming.boundaryGaps;
++        last.boundaryUs = bulkInTiming.boundaryUs;
++        last.valid = true;
++    }
++
 +    void writeTiming(bool interrupted)
 +    {
 +        if (!appendTiming || !timing.commands) return;
++        saveLastTiming(interrupted);
 +        const auto kib = [](uint32_t bytes, uint32_t us) {
 +            return us ? uint32_t(uint64_t(bytes) * 1000000 / (uint64_t(us) * 1024)) : 0;
 +        };
 +        const uint32_t elapsed = timing.usbQueued ? lastReply - firstSelection : 0;
-+        char summary[1200];
-+        const int size = snprintf(summary, sizeof(summary),
++        // Disconnect cleanup has stopped active transfers and recycled both
++        // slots. Reuse the start of the stopped DMA scratch area, which stays
++        // before pcmFrames() so a pending direct CDC IN buffer is not aliased.
++        auto *summary = reinterpret_cast<char *>(storageBase + slotBytes);
++        const int size = snprintf(summary, timingSummaryBytes,
 +            "SCP1 commands=%lu failed=%lu interrupted=%u in_bytes=%lu out_bytes=%lu pio_bytes=%lu "
 +            "scsi_us=%lu data_in_us=%lu data_out_us=%lu between_us=%lu usb_queued_bytes=%lu "
 +            "usb_overlap_queued_bytes=%lu first_select_to_last_queue_us=%lu data_in_kib_s=%lu "
@@ -6647,7 +6809,20 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +              (unsigned long)(timing.chainGapUs - timing.chainRxWaitUs)
 +#endif
 +            );
-+        if (size > 0 && unsigned(size) < sizeof(summary)) appendTiming(summary);
++        if (size > 0 && unsigned(size) < timingSummaryBytes) appendTiming(summary);
++#ifdef SCP1_PCM_STREAM_IN
++        if (timing.pcmInChunks)
++        {
++            const int n = snprintf(summary, timingSummaryBytes,
++                "SCP1 PCM IN chunks=%lu boundaries=%lu dma_us=%lu decode_us=%lu rearm_us=%lu "
++                "frame_wait_us=%lu frame_wait_count=%lu immediate_rearms=%lu\n",
++                (unsigned long)timing.pcmInChunks, (unsigned long)timing.pcmInBoundaries,
++                (unsigned long)timing.pcmInDmaUs, (unsigned long)timing.pcmInDecodeUs,
++                (unsigned long)timing.pcmInRearmUs, (unsigned long)timing.pcmInFrameWaitUs,
++                (unsigned long)timing.pcmInFrameWaitCount, (unsigned long)timing.pcmInImmediateRearms);
++            if (n > 0 && unsigned(n) < timingSummaryBytes) appendTiming(summary);
++        }
++#endif
 +        if (bulkInTiming.commands)
 +        {
 +            char line[256];
@@ -6731,6 +6906,9 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +        if (!dataInActive) return;
 +        scsiHostPhyFinishDataIn(dmaScratch, nullptr);
 +        dataInActive = false;
++#ifdef SCP1_PCM_STREAM_IN
++        dataInDone = false;
++#endif
 +    }
 +
 +    bool observeDataOutDone()
@@ -6844,11 +7022,11 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +        {
 +            ++timing.commands;
 +            timing.failed += result != Ok || !s.status || s.reply[9] != 0 ||
-+                             s.in != get16(s.request + 10) || s.out != outSize(s);
++                             s.in != expectedIn(s) || s.out != outSize(s);
 +            timing.in += s.in;
 +            timing.out += s.out;
 +            previousBulkIn = result == Ok && s.status && s.reply[9] == 0 && isBulkIn(s) &&
-+                             s.in == get16(s.request + 10);
++                             s.in == expectedIn(s);
 +            if (previousBulkIn)
 +            {
 +                ++bulkInTiming.commands;
@@ -6878,6 +7056,13 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +                }
 +            }
 +        }
++#ifdef SCP1_PCM_STREAM_IN
++        if (s.pcmIn)
++        {
++            finishPcmWait();
++            pcmBoundaryPending = false;
++        }
++#endif
 +        if (active)
 +        {
 +            cancelDataIn();
@@ -6897,7 +7082,11 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +                       (supportsDiscardIn() ? discardInCapability : 0)) :
 +                      s.discardIn ? discardInFlag : s.out == largeOutBytes ? largeFlag : 0;
 +#ifdef SCP1_PCM_STREAM_IN
-+        if (streamsPcm(s) || (result == Ok && isPcmProbe(s)))
++        if (result == Ok && isPcm64Probe(s))
++            s.reply[11] = pcmInFlag | pcmFullFlag;
++        else if (streamsPcm(s))
++            s.reply[11] = s.in == fullPcmInBytes ? pcmInFlag | pcmFullFlag : pcmInFlag;
++        else if (result == Ok && isPcmProbe(s))
 +            s.reply[11] = pcmInFlag;
 +#endif
 +#ifdef SCP1_USB_IN_SLOTS_TEST
@@ -6911,12 +7100,16 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +            s.reply[11] = usbRing(s) ? largeFlag : usbRingMode(s) >> 8;
 +#endif
 +#endif
++#ifdef SCP1_PCM_STREAM_IN
++        put16(s.reply + 12, streamsPcm(s) && s.in == fullPcmInBytes ? 0 : s.in);
++#else
 +        put16(s.reply + 12, s.in);
++#endif
 +        put16(s.reply + 14, s.out);
 +        s.sending = headerSize + (s.discardIn || streamsPcm(s) ? 0 : s.in);
 +        s.complete = true;
 +        previousGood = result == Ok && s.status && s.reply[9] == 0 &&
-+                       s.in == get16(s.request + 10) && s.out == outSize(s);
++                       s.in == expectedIn(s) && s.out == outSize(s);
 +        if (leavePreparedBulk)
 +        {
 +            if (!previousGood)
@@ -7078,7 +7271,7 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +        if (usbRing(s)) return stepUsbRing(s);
 +#endif
 +        if (!cdbLen) return finish(s, Ok); // USB-only protocol probe.
-+        const unsigned maxIn = get16(s.request + 10), maxOut = outSize(s);
++        const unsigned maxIn = expectedIn(s), maxOut = outSize(s);
 +        uint8_t *cdb = s.request + headerSize;
 +        if (!active)
 +        {
@@ -7088,7 +7281,8 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +                return finish(s, PhaseError);
 +            if (leavePreparedBulk) preparedCommandStart = time_us_32();
 +            if ((s.discardIn || streamsPcm(s)) && (!isBulkIn(s) ||
-+                ((unsigned(cdb[2]) << 16) | (unsigned(cdb[3]) << 8) | cdb[4]) != maxIn))
++                ((unsigned(cdb[2]) << 16) | (unsigned(cdb[3]) << 8) | cdb[4]) != maxIn ||
++                (isPcmFull(s) && cdb[1])))
 +                return finish(s, PhaseError);
 +            if (appendTiming)
 +            {
@@ -7129,12 +7323,35 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +
 +        if (dataInActive)
 +        {
++#ifdef SCP1_PCM_STREAM_IN
++            if (!dataInDone)
++            {
++                if (!scsiHostPhyDataInDone()) return;
++                dataInDone = true;
++                dataInDoneAt = appendTiming ? time_us_32() : 0;
++                if (s.pcmIn && pcmFramesFull())
++                {
++                    startPcmWait();
++                    return;
++                }
++            }
++            else if (s.pcmIn && pcmFramesFull())
++            {
++                startPcmWait();
++                return;
++            }
++            const uint32_t doneAt = appendTiming ? dataInDoneAt : 0;
++#else
 +            if (!scsiHostPhyDataInDone()) return;
++            const uint32_t doneAt = appendTiming ? time_us_32() : 0;
++#endif
 +            if (appendTiming)
 +            {
-+                const uint32_t doneAt = time_us_32();
 +                const uint32_t elapsed = doneAt - dmaAt;
 +                timing.inUs += elapsed;
++#ifdef SCP1_PCM_STREAM_IN
++                if (s.pcmIn) timing.pcmInDmaUs += elapsed;
++#endif
 +                if (s.discardIn) discardInUs += elapsed;
 +                if (s.fullDiscard) discardPhaseAt.dataEnd = doneAt;
 +            }
@@ -7142,12 +7359,21 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +#ifdef SCP1_PCM_STREAM_IN
 +            const unsigned pcmIndex = pcmWriteIndex();
 +            if (s.pcmIn) destination = pcmFrames() + pcmIndex * dmaInBytes;
++            const uint32_t pcmDecodeStart = appendTiming && s.pcmIn ? time_us_32() : 0;
 +#endif
 +            const int count = scsiHostPhyFinishDataIn(dmaScratch, destination);
 +            dataInActive = false;
++#ifdef SCP1_PCM_STREAM_IN
++            dataInDone = false;
++#endif
 +            if (count < 0) return finish(s, PhyError);
 +#ifdef SCP1_PCM_STREAM_IN
 +            if (s.pcmIn && count) queuePcm(s, pcmIndex, count);
++            if (s.pcmIn && appendTiming && count > 0)
++            {
++                ++timing.pcmInChunks;
++                timing.pcmInDecodeUs += time_us_32() - pcmDecodeStart;
++            }
 +#endif
 +#ifdef SCP1_DISCARD_RAW_SLOTS
 +            if (s.discardIn && !s.fullDiscard)
@@ -7172,9 +7398,46 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +            if (appendTiming) timing.pioBytes += count;
 +            lastProgress = platform_millis();
 +            // Re-sample phase only after the PIO has handed ACK back to GPIO.
++#ifdef SCP1_PCM_STREAM_IN
++            if (s.pcmIn)
++            {
++                const bool boundary = count > 0 && s.in < maxIn;
++                if (appendTiming && boundary)
++                {
++                    ++timing.pcmInBoundaries;
++                    pcmBoundaryPending = true;
++                    pcmBoundaryAt = doneAt;
++                }
++                if (boundary && !s.status && !s.out && scsiHostPhyGetPhase() == DATA_IN)
++                {
++                    // The raw DMA scratch is free again after decoding. Rearm
++                    // before USB work so the next SCSI chunk overlaps CDC IN,
++                    // even when both verified PCM frames are still draining.
++                    const unsigned remaining = maxIn - s.in;
++                    const unsigned chunk = remaining < dmaInBytes ? remaining : dmaInBytes;
++                    const uint32_t start = appendTiming ? time_us_32() : 0;
++                    if (!dmaScratch || !scsiHostPhyStartDataIn(dmaScratch, chunk, false))
++                        return finish(s, PhyError);
++                    dataInActive = true;
++                    dataInDone = false;
++                    dataInDoneAt = 0;
++                    dmaAt = start;
++                    finishPcmWait();
++                    if (appendTiming && pcmBoundaryPending)
++                    {
++                        timing.pcmInRearmUs += start - pcmBoundaryAt;
++                        pcmBoundaryPending = false;
++                        ++timing.pcmInImmediateRearms;
++                    }
++                    else
++                        pcmBoundaryPending = false;
++                    return;
++                }
++                return;
++            }
++#endif
 +            return;
 +        }
-+
 +        if (dataOutActive)
 +        {
 +            if (!observeDataOutDone())
@@ -7233,9 +7496,6 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +            return finish(s, PhaseError);
 +        else if (phase == DATA_IN && !s.status && s.in < maxIn && !s.out)
 +        {
-+#ifdef SCP1_PCM_STREAM_IN
-+            if (s.pcmIn && pcmFramesFull()) return;
-+#endif
 +#ifdef SCP1_DISCARD_RAW_SLOTS
 +            const bool raw = s.discardIn && !s.fullDiscard;
 +            const uint32_t start = (appendTiming || raw) ? time_us_32() : 0;
@@ -7272,6 +7532,18 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +                if (appendTiming && s.fullDiscard) ++discardPhaseAt.runs;
 +                dataInActive = true;
 +                dmaAt = start;
++#ifdef SCP1_PCM_STREAM_IN
++                dataInDone = false;
++                dataInDoneAt = 0;
++                finishPcmWait();
++                if (s.pcmIn && appendTiming && pcmBoundaryPending)
++                {
++                    timing.pcmInRearmUs += start - pcmBoundaryAt;
++                    pcmBoundaryPending = false;
++                }
++                else if (s.pcmIn)
++                    pcmBoundaryPending = false;
++#endif
 +                return;
 +            }
 +            if (requireDma) return finish(s, PhyError);
@@ -7364,8 +7636,12 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +    static constexpr unsigned slotBytes = 2 * (requestSize + replySize);
 +    /// Minimum size in bytes of the caller-supplied workspace.
 +    static constexpr unsigned bufferSize = largeOutBytes;
++    // writeTiming reuses this much stopped DMA scratch before pcmFrames().
++    static constexpr unsigned timingSummaryBytes = 1200;
 +    // Wide replies use more slot storage; rearm DMA within the same CDB.
 +    static_assert(slotBytes + 3 + dmaInBytes * sizeof(uint32_t) <= bufferSize, "SCP1 scratch layout");
++    static_assert(slotBytes + timingSummaryBytes <= slotBytes + 3 + dmaInBytes * sizeof(uint32_t),
++                  "SCP1 timing summary must not overlap PCM frames");
 +#if defined(SCP1_USB_IN_SLOTS_TEST) || defined(SCP1_DISCARD_RAW_PCM) || defined(SCP1_PCM_STREAM_IN)
 +    static_assert(slotBytes + 3 + dmaInBytes * sizeof(uint32_t) + 2 * dmaInBytes <= bufferSize,
 +                  "SCP1 PCM slots must fit in existing scratch");
@@ -7444,6 +7720,10 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +                    ++discardPcmFailed;
 +                }
 +#endif
++#ifdef SCP1_PCM_STREAM_IN
++                finishPcmWait();
++                pcmBoundaryPending = false;
++#endif
 +                cancelDataIn();
 +                cancelDataOut();
 +#ifdef SCP1_USB_RX_RING_DMA
@@ -7457,6 +7737,9 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +                preparedFinal = preparedDone = false;
 +#ifdef SCP1_PCM_STREAM_IN
 +                pcmIn = {};
++                dataInDone = false;
++                dataInDoneAt = pcmBoundaryAt = pcmWaitAt = 0;
++                pcmWaitActive = false;
 +#endif
 +#ifdef SCP1_USB_IN_SLOTS_TEST
 +                usbIn = {};
@@ -7691,7 +7974,9 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +                const bool discard = supportsDiscardIn(flags & fullDiscardFlag) && (flags & discardInFlag) &&
 +                                     !(flags & ~(discardInFlag | fullDiscardFlag | 1)) && cdb == 6 && in && !out;
 +#ifdef SCP1_PCM_STREAM_IN
-+                const bool pcm = dmaScratch && (flags & ~1u) == pcmInFlag && cdb == 6 && in && !out;
++                const bool pcm = dmaScratch && cdb == 6 && !out &&
++                                 (((flags & ~1u) == pcmInFlag && in) ||
++                                  ((flags & ~1u) == (pcmInFlag | pcmFullFlag) && !in));
 +                const unsigned inLimit = pcm ? maxPcmInBytes : maxInBytes;
 +#else
 +                constexpr bool pcm = false;
@@ -7710,7 +7995,7 @@ index 0000000000000000000000000000000000000000..fbc1f5805e62c9970fc9f3d84cd0af1e
 +                     (cdb ? cdb < 6 || cdb > maxCdb || target > 7 || target == initiator
 +                          : target || in || out || flags)));
 +                if (memcmp(rx.request, "SCP1", 4) || invalid ||
-+                    (leavePreparedBulk && (target != 6 || cdb != 6 || in || sink)))
++                    (leavePreparedBulk && (target != 6 || cdb != 6 || in || sink || pcm)))
 +                    fault = true;
 +                else
 +                {

@@ -2,8 +2,8 @@
 
 use bluescsi_akai_client::{
     probe_timed_pcm, read_timed_pcm_window, AkaiTextClient, AppendProgress, GroupedSampleEntry,
-    MultiPage, PanelMode, PanelPage, PanelState, ProgramEditPage, SampleListEntry, SampleMemory,
-    Scp1Client, SinglePage,
+    MultiPage, PcmReadWindow, PanelMode, PanelPage, PanelState, ProgramEditPage, SampleListEntry,
+    SampleMemory, Scp1Client, Scp1Config, SinglePage,
 };
 use std::fmt::Write as _;
 use std::io::{self, Cursor, Read, Write};
@@ -89,6 +89,7 @@ impl AppendFixture {
     fn new(caps: u8) -> Self {
         Self {
             reply: [
+                scp_reply(*b"CP64", 255, 255, 0, 0, 0),
                 scp_reply(*b"CP32", 255, 255, 64, 0, 0),
                 scp_reply(*b"CAP1", 255, 255, caps, 0, 0),
             ]
@@ -223,7 +224,7 @@ fn sent_commands(mut sent: &[u8]) -> Vec<(u16, Vec<u8>, Vec<u8>)> {
 #[test]
 fn scp1_lists_samples_by_zero_based_slot_on_the_same_session() {
     let mut fixture = AppendFixture::new(31);
-    fixture.reply.truncate(16); // Listing does not need the DATA OUT capability probe.
+    fixture.reply.truncate(32); // Listing does not need the DATA OUT capability probe.
     let mut names = b"\xf0\x47\0\x05\x48\x02\0".to_vec();
     names.extend([29, 19, 24, 15]); // SINE
     names.extend([10; 8]);
@@ -249,8 +250,8 @@ fn scp1_lists_samples_by_zero_based_slot_on_the_same_session() {
     );
     assert!(client.list_samples().unwrap().is_empty());
     let commands = sent_commands(&port.sent);
-    assert_eq!(commands.len(), 13);
-    for seq in commands[1..].chunks(6) {
+    assert_eq!(commands.len(), 14);
+    for seq in commands[2..].chunks(6) {
         assert_eq!(seq[2].2, b"\xf0\x47\0\x04\x48\xf7");
         assert_eq!(seq[5].1, [9, 0, 0, 0, 0, 0]);
     }
@@ -263,7 +264,7 @@ fn scp1_rejects_invalid_sample_lists_without_reusing_the_session() {
     oversized.push(0xf7);
     for names in [b"\xf0\x47\0\x05\x48\x01\0\xf7".as_slice(), &oversized] {
         let mut fixture = AppendFixture::new(31);
-        fixture.reply.truncate(16);
+        fixture.reply.truncate(32);
         fixture.metadata(names, 6);
         let mut port = Port::new(fixture.reply);
         let mut client = Scp1Client::connect(&mut port, 6).unwrap();
@@ -275,7 +276,7 @@ fn scp1_rejects_invalid_sample_lists_without_reusing_the_session() {
             client.list_samples().unwrap_err().kind(),
             io::ErrorKind::NotConnected
         );
-        assert_eq!(sent_commands(&port.sent).len(), 7);
+        assert_eq!(sent_commands(&port.sent).len(), 8);
     }
 }
 
@@ -527,12 +528,14 @@ fn split_fixture_with_batch_list(batch_list: Option<&[u8]>) -> Vec<u8> {
 
 #[test]
 fn split_upload_checks_framing_and_every_readback_window() {
-    check_split_upload_framing(false);
+    for bytes in [16_384, 32_768, 65_536] {
+        check_split_upload_framing(false, bytes);
+    }
 }
 
 #[test]
 fn split_fast_upload_checks_framing_and_header_without_reading_pcm() {
-    check_split_upload_framing(true);
+    check_split_upload_framing(true, 65_536);
 }
 
 #[test]
@@ -671,17 +674,29 @@ fn split_batch_accepts_middle_insertions_and_tracks_shifted_slots() {
         reply.extend(b"PCM_US 123\n");
     }
     reply.extend(&text_replies(&[&after_second, &header_reply(3, &raw)])[intro.len()..]);
+    reply.extend(b"OK SCP1-1\n");
+    reply.extend(scp_reply(*b"CP64", 255, 255, 0, 0, 0));
+    reply.extend(scp_reply(*b"CP32", 255, 255, 64, 0, 0));
+    for (tag, pcm) in [(0u32, [1, 0]), (6, [2, 0])] {
+        scp_window(&mut reply, tag, 2);
+        scp_chunk(&mut reply, tag + 4, 0, &pcm);
+        reply.extend(scp_reply((tag + 4).to_le_bytes(), 0, 0, 64, 2, 0));
+        reply.extend(scp_reply((tag + 5).to_le_bytes(), 0, 0, 0, 0, 0));
+    }
     let mut port = Port::new(reply);
     let mut client = AkaiTextClient::connect(&mut port).unwrap();
     let mut plan = client.prepare_split_mono_append().unwrap();
-    for name in ["1INE", "2INE"] {
+    let sources: [(&str, &[u8]); 2] = [("1INE", &[1, 0]), ("2INE", &[2, 0])];
+    for (name, pcm) in sources {
         let result = client
-            .append_split_batch_fast(&mut plan, name, 44_100, &[0, 0], |_| Continue(()))
+            .append_split_batch_fast(&mut plan, name, 44_100, pcm, |_| Continue(()))
             .unwrap();
         assert_eq!(result.sample.slot, 1);
         assert!(result.readback_pcm.is_zero());
     }
-    client.verify_split_batch(&plan).unwrap();
+    client
+        .finish_split_batch_scp1(&plan, &sources, bluescsi_akai_client::PcmReadWindow::KiB512)
+        .unwrap();
     let entries: Vec<_> = plan
         .entries()
         .iter()
@@ -694,11 +709,18 @@ fn split_batch_accepts_middle_insertions_and_tracks_shifted_slots() {
     let sent = String::from_utf8_lossy(&port.sent);
     assert!(sent.contains("SCP1WRITE 02"));
     assert!(sent.contains("SCP1WRITE 03"));
-    assert!(sent.ends_with("LIST\nSDAT 0003\n"));
+    assert!(sent.contains("LIST\nSDAT 0003\nSCP1BEGIN\n"));
+    let slots: Vec<_> = port
+        .sent
+        .windows(6)
+        .filter(|bytes| bytes[..5] == [0xf0, 0x47, 0, 0x0c, 0x48])
+        .map(|bytes| bytes[5])
+        .collect();
+    assert_eq!(slots, [2, 1]);
     assert!(!sent.contains("BPSRT "));
 }
 
-fn check_split_upload_framing(fast: bool) {
+fn check_split_upload_framing(fast: bool, request_bytes: usize) {
     let (header, mut raw) = sample_reply([0, 0], true);
     let pcm: Vec<u8> = (0..65_538).map(|i| (i % 251) as u8).collect();
     raw[0] = 3;
@@ -720,16 +742,22 @@ fn check_split_upload_framing(fast: bool) {
     reply.extend(scp_reply(2u32.to_le_bytes(), 0, 0, 0, 0, 2));
     reply.extend(&text_replies(&[&names, &header])[b"AKAI-INFO-1\n".len()..]);
     if !fast {
-        for window in pcm.chunks(16_384) {
-            reply.extend(b"OK\n");
-            reply.extend(window);
+        for request in pcm.chunks(request_bytes) {
+            for window in request.chunks(16_384) {
+                reply.extend(b"OK\n");
+                reply.extend(window);
+            }
             reply.extend(b"DONE PCM_US 15\n");
         }
     }
     reply.extend(b"PCM_US 123\n");
     let mut port = Port::new(reply);
     let mut client = AkaiTextClient::connect(&mut port).unwrap();
-    let plan = client.prepare_split_append().unwrap();
+    let mut plan = client.prepare_split_append().unwrap();
+    assert!(plan.set_readback_request_bytes(131_072).is_err());
+    if request_bytes != 16_384 {
+        plan.set_readback_request_bytes(request_bytes).unwrap();
+    }
     let mut progress = Vec::new();
     let on_progress = |event| {
         progress.push(event);
@@ -744,7 +772,12 @@ fn check_split_upload_framing(fast: bool) {
     assert_eq!(verified.sample.slot, 0);
     assert_eq!(verified.sample.header, raw);
     assert_eq!(verified.upload_pcm.as_micros(), 123);
-    assert_eq!(verified.readback_pcm.as_micros(), if fast { 0 } else { 75 });
+    let requests = if fast {
+        0
+    } else {
+        pcm.len().div_ceil(request_bytes)
+    };
+    assert_eq!(verified.readback_pcm.as_micros(), requests as u128 * 15);
     assert_eq!(progress.len(), 4);
     assert!(matches!(
         progress[1],
@@ -765,9 +798,9 @@ fn check_split_upload_framing(fast: bool) {
     expected.extend(&pcm[65_536..]);
     expected.extend(b"LIST\nSDAT 0000\n");
     if !fast {
-        for (index, chunk) in pcm.chunks(16_384).enumerate() {
-            expected
-                .extend(format!("BPSRT 00{:08x}{:04x}\n", index * 8192, chunk.len() / 2).bytes());
+        for (index, chunk) in pcm.chunks(request_bytes).enumerate() {
+            let offset = index * request_bytes / 2;
+            expected.extend(format!("BPSRT 00{offset:08x}{:04x}\n", chunk.len() / 2).bytes());
         }
     }
     expected.extend(b"SCP1PCMTIME\n");
@@ -929,7 +962,7 @@ fn text_reads_list_single_header_and_memory_with_fragmented_io() {
 #[test]
 fn scp1_metadata_uses_base_capability_and_distinguishes_vacancy() {
     let mut fixture = AppendFixture::new(0);
-    fixture.reply.drain(..16);
+    fixture.reply.drain(..32);
     let (message, raw) = sample_reply([0, 8], false); // slot 128, nibble selectors
     fixture.metadata(&message, 8);
     fixture.metadata(NO_SAMPLE, 8);
@@ -993,13 +1026,13 @@ fn metadata_errors_do_not_retry_or_allow_reuse() {
         b"\xf0\x47\0\x0b\x48\0\0\x03\0\xf7",
     ] {
         let mut fixture = AppendFixture::new(0);
-        fixture.reply.truncate(16);
+        fixture.reply.truncate(32);
         fixture.metadata(reply, 8);
         let mut port = Port::new(fixture.reply);
         let mut client = Scp1Client::connect(&mut port, 6).unwrap();
         assert_eq!(client.sample_info(0).unwrap_err().kind(), InvalidData);
         assert_eq!(client.sample_memory().unwrap_err().kind(), NotConnected);
-        assert_eq!(sent_commands(&port.sent).len(), 7);
+        assert_eq!(sent_commands(&port.sent).len(), 8);
     }
 }
 
@@ -1062,7 +1095,7 @@ fn scp1_append_streams_64k_and_checks_readback() {
 fn append_preflight_refuses_unsafe_slot_mapping_without_writing() {
     for scenario in ["wrong first slot", "unlisted at candidate", "full"] {
         let mut fixture = AppendFixture::new(0);
-        fixture.reply.drain(..16); // Metadata session, no streaming probe.
+        fixture.reply.drain(..32); // Metadata session, no streaming probe.
         let count = match scenario {
             "wrong first slot" => 3usize,
             "full" => 255,
@@ -1190,7 +1223,7 @@ fn panel_state_reads_plain_pages_on_both_transports_and_edit_pages_on_scp1() {
         let reply = mode_reply(mode);
         let mut text = mode_text_reply(&reply);
         let mut fixture = AppendFixture::new(0);
-        fixture.reply.drain(..16); // Metadata uses CAP1, not CP32.
+        fixture.reply.drain(..32); // Metadata uses CAP1, not CP32.
         fixture.metadata(&reply, MODE_REQUEST.len() as u16);
         if let Some(word) = page {
             for (i, nibble) in page_reply[12..16].iter_mut().enumerate() {
@@ -1309,7 +1342,7 @@ fn panel_mode_is_read_only_over_text_and_scp1() {
         assert_eq!(port.sent, b"INFOCAPS\nMODE\n");
 
         let mut fixture = AppendFixture::new(0);
-        fixture.reply.drain(..16); // Metadata uses CAP1, not CP32.
+        fixture.reply.drain(..32); // Metadata uses CAP1, not CP32.
         fixture.metadata(&reply, MODE_REQUEST.len() as u16);
         let mut port = Port::new(fixture.reply);
         let mut client = Scp1Client::connect_metadata(&mut port, 6).unwrap();
@@ -1366,7 +1399,7 @@ fn register_reply(index: u8, number: u8) -> [u8; 15] {
 
 fn metadata_fixture() -> AppendFixture {
     let mut fixture = AppendFixture::new(0);
-    fixture.reply.drain(..16); // Keep CAP1 only.
+    fixture.reply.drain(..32); // Keep CAP1 only.
     fixture
 }
 
@@ -1803,7 +1836,7 @@ fn grouped_list_keeps_first_position_and_only_reads_unique_name_candidates() {
     );
 
     let mut fixture = AppendFixture::new(31);
-    fixture.reply.truncate(16); // Only the initial CP32 probe is used.
+    fixture.reply.truncate(32); // Only the initial CP32 probe is used.
     fixture.metadata(&names, 6);
     for header in &headers {
         fixture.metadata(header, 8);
@@ -1848,7 +1881,7 @@ fn append_paths_refuse_resident_stereo_before_sending_shdr_or_pcm() {
     for (tag, partner) in [(0x83, 0xffff), (3, 0x2345)] {
         for operation in ["prepare", "prepared", "mono", "stereo"] {
             let mut fixture = AppendFixture::new(31);
-            fixture.reply.rotate_left(16);
+            fixture.reply.rotate_left(32);
             if operation == "prepared" {
                 fixture.metadata(&before, 6);
                 for (slot, name) in names.iter().enumerate() {
@@ -1906,7 +1939,7 @@ fn append_paths_refuse_resident_stereo_before_sending_shdr_or_pcm() {
 fn prepared_append_revalidates_and_returns_verified_header_in_one_session() {
     let pcm = [0x34, 0x12];
     let mut fixture = AppendFixture::new(31);
-    fixture.reply.rotate_left(16); // Session negotiates CAP1 before CP32.
+    fixture.reply.rotate_left(32); // Session negotiates CAP1 before CP32.
     fixture.preflight(true);
     fixture.preflight(true);
     fixture.start_write(b"\xf0\x47\0\x16\x48\0\xf7");
@@ -1962,7 +1995,7 @@ fn scp1_mono_append_verifies_and_returns_the_middle_list_index() {
     for prepared in [false, true] {
         let mut fixture = AppendFixture::new(31);
         if prepared {
-            fixture.reply.rotate_left(16);
+            fixture.reply.rotate_left(32);
         }
         for _ in 0..=usize::from(prepared) {
             fixture.metadata(&before, 6);
@@ -2024,7 +2057,7 @@ fn stereo_append_accepts_left_in_a_reused_position_and_right_at_the_end() {
     use sample_messages::{header, list};
 
     let mut fixture = AppendFixture::new(31);
-    fixture.reply.rotate_left(16);
+    fixture.reply.rotate_left(32);
     let pcm = [1, 2];
     for (before, after, name, actual_slot) in [
         (&["A", "C"][..], &["A", "D-L", "C"][..], "D-L", 1),
@@ -2082,7 +2115,7 @@ fn stereo_channel_rejects_ambiguous_or_missing_partners_without_io() {
         assert_eq!(error.error.kind(), io::ErrorKind::InvalidInput);
         assert!(!error.ram_may_have_changed);
     }
-    assert_eq!(port.sent.len(), 16); // CP32 only.
+    assert_eq!(port.sent.len(), 32); // CP64 (negative) and CP32 probes only.
 }
 
 #[test]
@@ -2096,7 +2129,7 @@ fn stereo_right_accepts_native_header_but_still_verifies_pcm_and_inventory() {
         "late change",
     ] {
         let mut fixture = AppendFixture::new(31);
-        fixture.reply.rotate_left(16);
+        fixture.reply.rotate_left(32);
         let left = [11, 39, 22, 10, 10, 10, 10, 10, 10, 10, 10, 10]; // A-L
         let mut right = left;
         right[2] = 28; // A-R
@@ -2209,7 +2242,7 @@ fn prepared_append_reports_stale_plan_and_safe_cancellation_boundaries() {
         "failed exit",
     ] {
         let mut fixture = AppendFixture::new(0);
-        fixture.reply.rotate_left(16);
+        fixture.reply.rotate_left(32);
         fixture.preflight(true);
         match scenario {
             "stale list" => fixture.metadata(
@@ -2285,6 +2318,7 @@ fn hybrid_session_does_not_use_buffered_pcm_on_a_malformed_probe() {
 #[test]
 fn scp1_reads_16k_fallback_with_fragmented_headers_and_not_ready_poll() {
     let mut reply = [
+        scp_reply(*b"CP64", 255, 255, 0, 0, 0),
         scp_reply(*b"CP32", 255, 255, 0, 0, 0),
         scp_reply(*b"CPI1", 255, 255, 64, 0, 0),
     ]
@@ -2310,14 +2344,18 @@ fn scp1_reads_16k_fallback_with_fragmented_headers_and_not_ready_poll() {
         pcm
     );
     let commands = sent_commands(&port.sent);
-    assert_eq!(&commands[7], &(64, vec![0x0e, 0, 0, 0x40, 0, 128], vec![]));
-    assert_eq!(&commands[8], &(65, vec![0x0e, 0, 0, 0, 2, 128], vec![]));
+    assert_eq!(&commands[8], &(64, vec![0x0e, 0, 0, 0x40, 0, 128], vec![]));
+    assert_eq!(&commands[9], &(65, vec![0x0e, 0, 0, 0, 2, 128], vec![]));
 }
 
 #[test]
 fn scp1_timeout_or_failed_bulk_exit_never_returns_pcm() {
     for timeout in [false, true] {
-        let mut reply = scp_reply(*b"CP32", 255, 255, 64, 0, 0);
+        let mut reply = [
+            scp_reply(*b"CP64", 255, 255, 0, 0, 0),
+            scp_reply(*b"CP32", 255, 255, 64, 0, 0),
+        ]
+        .concat();
         scp_window(&mut reply, 0, 2);
         scp_chunk(&mut reply, 4, 0, &[1, 2]);
         reply.extend(scp_reply(4u32.to_le_bytes(), 0, 0, 64, 2, 0));
@@ -2337,7 +2375,7 @@ fn scp1_timeout_or_failed_bulk_exit_never_returns_pcm() {
             client.download_pcm(0, 0, 1).unwrap_err().kind(),
             io::ErrorKind::NotConnected
         );
-        assert_eq!(sent_commands(&port.sent).len(), 7);
+        assert_eq!(sent_commands(&port.sent).len(), 8);
     }
 }
 
@@ -2479,7 +2517,7 @@ fn scp1_append_rejects_duplicate_names_and_occupied_slots_before_writing() {
             .to_string()
             .contains(expected));
         let commands = sent_commands(&port.sent);
-        assert_eq!(commands.len(), if duplicate { 8 } else { 14 });
+        assert_eq!(commands.len(), if duplicate { 9 } else { 15 });
         assert!(!commands
             .iter()
             .any(|(_, cdb, data)| cdb == &[9, 0, 1, 1, 0, 0]
@@ -2489,7 +2527,11 @@ fn scp1_append_rejects_duplicate_names_and_occupied_slots_before_writing() {
 
 #[test]
 fn scp1_reads_two_32k_cdbs_and_a_short_window_with_frame_offsets() {
-    let mut reply = scp_reply(*b"CP32", 255, 255, 64, 0, 0);
+    let mut reply = [
+        scp_reply(*b"CP64", 255, 255, 0, 0, 0),
+        scp_reply(*b"CP32", 255, 255, 64, 0, 0),
+    ]
+    .concat();
     let pcm: Vec<_> = (0..65538u32).map(|i| (i ^ (i >> 8)) as u8).collect();
     scp_window(&mut reply, 0, 65536);
     for (index, block) in pcm[..65536].chunks(32768).enumerate() {
@@ -2505,13 +2547,22 @@ fn scp1_reads_two_32k_cdbs_and_a_short_window_with_frame_offsets() {
     reply.extend(scp_reply(11u32.to_le_bytes(), 0, 0, 64, 2, 0));
     reply.extend(scp_reply(12u32.to_le_bytes(), 0, 0, 0, 0, 0));
     let mut port = Port::new(reply);
-    let mut client = Scp1Client::connect(&mut port, 6).unwrap();
+    let mut client = Scp1Client::connect_with_config(
+        &mut port,
+        6,
+        Scp1Config {
+            pcm_read_window: PcmReadWindow::KiB64,
+            ..Scp1Config::default()
+        },
+    )
+    .unwrap();
     assert_eq!(client.download_pcm(3, 129, 32769).unwrap(), pcm);
     assert_eq!(port.reply.position(), port.reply.get_ref().len() as u64);
-    assert_eq!(port.sent.len(), 16 + 13 * 22 + 36);
-    assert_eq!(&port.sent[4..8], b"CP32");
-    let first_sysex = 16 + 3 * 22;
-    let second_sysex = 16 + 10 * 22 + 18;
+    assert_eq!(port.sent.len(), 32 + 13 * 22 + 36);
+    assert_eq!(&port.sent[4..8], b"CP64");
+    assert_eq!(&port.sent[20..24], b"CP32");
+    let first_sysex = 32 + 3 * 22;
+    let second_sysex = 32 + 10 * 22 + 18;
     assert_eq!(
         &port.sent[first_sysex..first_sysex + 18],
         &[0xf0, 0x47, 0, 0x0c, 0x48, 3, 0, 1, 1, 0, 0, 0, 0, 2, 0, 1, 0, 0xf7]
@@ -2520,7 +2571,7 @@ fn scp1_reads_two_32k_cdbs_and_a_short_window_with_frame_offsets() {
         &port.sent[second_sysex..second_sysex + 18],
         &[0xf0, 0x47, 0, 0x0c, 0x48, 3, 0, 1, 1, 2, 0, 1, 0, 0, 0, 1, 0, 0xf7]
     );
-    let first_read = 16 + 4 * 22 + 18;
+    let first_read = 32 + 4 * 22 + 18;
     assert_eq!(
         &port.sent[first_read + 14..first_read + 22],
         &[64, 0, 0x0e, 0, 0, 0x80, 0, 0x80]
@@ -2534,11 +2585,12 @@ fn scp1_reads_two_32k_cdbs_and_a_short_window_with_frame_offsets() {
 #[test]
 fn scp1_hybrid_waits_for_the_exact_switch_ack_before_probing() {
     let mut reply = b"OK SCP1-1\n".to_vec();
+    reply.extend(scp_reply(*b"CP64", 255, 255, 0, 0, 0));
     reply.extend(scp_reply(*b"CP32", 255, 255, 64, 0, 0));
     let mut port = Port::new(reply);
     port.read_limit = 1;
     assert!(Scp1Client::connect_hybrid(&mut port, 6).is_ok());
-    assert_eq!(&port.sent[..18], b"SCP1BEGIN\nSCP1CP32");
+    assert_eq!(&port.sent[..18], b"SCP1BEGIN\nSCP1CP64");
     assert_eq!(port.writes[1].1, 10);
 
     let mut port = Port::new(b"ERR transfer-active\n".to_vec());
@@ -2548,7 +2600,8 @@ fn scp1_hybrid_waits_for_the_exact_switch_ack_before_probing() {
 
 #[test]
 fn scp1_capability_fallback_is_only_for_a_valid_negative_probe() {
-    let mut reply = scp_reply(*b"CP32", 255, 255, 0, 0, 0);
+    let mut reply = scp_reply(*b"CP64", 255, 255, 0, 0, 0);
+    reply.extend(scp_reply(*b"CP32", 255, 255, 0, 0, 0));
     reply.extend(scp_reply(*b"CPI1", 255, 255, 64, 0, 0));
     let mut port = Port::new(reply);
     let mut client = Scp1Client::connect(&mut port, 6).unwrap();
@@ -2556,14 +2609,15 @@ fn scp1_capability_fallback_is_only_for_a_valid_negative_probe() {
         client.download_pcm(0, 0xffffff, 1).unwrap_err().kind(),
         io::ErrorKind::InvalidInput
     );
-    assert_eq!(port.sent.len(), 32);
-    assert_eq!(&port.sent[20..24], b"CPI1");
+    assert_eq!(port.sent.len(), 48);
+    assert_eq!(&port.sent[36..40], b"CPI1");
 
     let mut port = Port::new(scp_reply(*b"WRNG", 255, 255, 0, 0, 0));
     assert!(Scp1Client::connect(&mut port, 6).is_err());
     assert_eq!(port.sent.len(), 16);
     let mut port = Port::new(
         [
+            scp_reply(*b"CP64", 255, 255, 0, 0, 0),
             scp_reply(*b"CP32", 255, 255, 0, 0, 0),
             scp_reply(*b"CPI1", 255, 255, 0, 0, 0),
         ]
@@ -2572,13 +2626,17 @@ fn scp1_capability_fallback_is_only_for_a_valid_negative_probe() {
     assert!(
         matches!(Scp1Client::connect(&mut port, 6), Err(err) if err.kind() == io::ErrorKind::Unsupported)
     );
-    assert_eq!(port.sent.len(), 32);
+    assert_eq!(port.sent.len(), 48);
 }
 
 #[test]
 fn scp1_invalid_chunks_and_terminal_failures_do_not_retry_or_return_pcm() {
     for failure in 0..6 {
-        let mut reply = scp_reply(*b"CP32", 255, 255, 64, 0, 0);
+        let mut reply = [
+            scp_reply(*b"CP64", 255, 255, 0, 0, 0),
+            scp_reply(*b"CP32", 255, 255, 64, 0, 0),
+        ]
+        .concat();
         scp_window(&mut reply, 0, 4);
         scp_chunk(
             &mut reply,
@@ -2607,13 +2665,17 @@ fn scp1_invalid_chunks_and_terminal_failures_do_not_retry_or_return_pcm() {
             client.download_pcm(0, 0, 2).unwrap_err().kind(),
             io::ErrorKind::NotConnected
         );
-        assert_eq!(port.sent.len(), 16 + 5 * 22 + 18);
+        assert_eq!(port.sent.len(), 32 + 5 * 22 + 18);
     }
 }
 
 #[test]
 fn scp1_wrong_advertised_length_leaves_bulk_without_reading_pcm() {
-    let mut reply = scp_reply(*b"CP32", 255, 255, 64, 0, 0);
+    let mut reply = [
+        scp_reply(*b"CP64", 255, 255, 0, 0, 0),
+        scp_reply(*b"CP32", 255, 255, 64, 0, 0),
+    ]
+    .concat();
     scp_window(&mut reply, 0, 16);
     reply.extend(scp_reply(4u32.to_le_bytes(), 0, 0, 0, 0, 0));
     let mut port = Port::new(reply);
@@ -2623,7 +2685,7 @@ fn scp1_wrong_advertised_length_leaves_bulk_without_reading_pcm() {
         .unwrap_err()
         .to_string()
         .contains("advertised 16"));
-    assert_eq!(port.sent.len(), 16 + 5 * 22 + 18);
+    assert_eq!(port.sent.len(), 32 + 5 * 22 + 18);
     assert!(port.sent.ends_with(&[9, 0, 0, 0, 0, 0]));
 }
 

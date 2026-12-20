@@ -1343,7 +1343,19 @@ impl<P: Read + Write + ?Sized> Scp1Client<'_, P> {
         sample::names(&reply)
     }
 
-    /// Verify the expected resident sample before enabling PCM and selecting it for PLAY.
+    /// Verify the expected resident sample, enable SCP1 PCM, and read one frame
+    /// to select it for PLAY. The read is two bytes (one mono signed PCM16LE
+    /// frame): SCP1 supports `download_pcm(slot, offset, 1)`, and even with CP64
+    /// negotiated a two-byte PCM read uses an ordinary length CDB rather than
+    /// the special 64 KiB CP64 CDB.
+    ///
+    /// The text-CDC `BPSRT` one-frame probe is not retained because SCP1 cannot
+    /// read one frame or because of a size limit. `SCP1BEGIN` on a Hybrid port
+    /// is one-way: returning to AKAI text requires dropping DTR, closing and
+    /// reopening the port. Callers that still need text CDC afterward, such as
+    /// a Snapshot import preflight reuse check, must therefore stay in text
+    /// mode and use the `BPSRT` probe; see the application docs for the actual
+    /// call sites.
     pub fn select_sample_for_play(
         &mut self,
         slot: u8,

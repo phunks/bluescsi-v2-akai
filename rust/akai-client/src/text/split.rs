@@ -1,4 +1,4 @@
-use super::timed_pcm::{pcm_time, probe_timed_pcm, read_timed_pcm_window, TIMED_PCM_WINDOW_FRAMES};
+use super::timed_pcm::{pcm_time, probe_timed_pcm, verify_timed_pcm, TIMED_PCM_WINDOW_FRAMES};
 use super::AkaiTextClient;
 use crate::{
     invalid,
@@ -13,18 +13,33 @@ use std::{
     time::{Duration, Instant},
 };
 
-
 /// Read-only snapshot, not a reservation. Use with the same sampler.
 #[derive(Debug)]
 pub struct PreparedSplitAppend {
     names: Vec<[u8; 12]>,
     entries: Vec<SampleListEntry>,
     max_frames: u32,
+    readback_request_bytes: usize,
     standalone_mono: bool,
     native_headers: Vec<(usize, Vec<u8>)>,
+    // Final slot and PCM byte count, in append order (not LIST order).
+    batch_uploads: Vec<(usize, usize)>,
 }
 
 impl PreparedSplitAppend {
+    /// Select 16 (default), 32 or 64 KiB per verified BPSRT request, in bytes.
+    /// The wire payload and scratch buffer remain at most 16 KiB. Fast uploads skip readback.
+    pub fn set_readback_request_bytes(&mut self, bytes: usize) -> io::Result<()> {
+        if !matches!(bytes, 16_384 | 32_768 | 65_536) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected 16, 32 or 64 KiB",
+            ));
+        }
+        self.readback_request_bytes = bytes;
+        Ok(())
+    }
+
     /// Sample names and slots tracked by this plan, including completed batch appends.
     pub fn entries(&self) -> &[SampleListEntry] {
         &self.entries
@@ -143,7 +158,8 @@ impl<P: Read + Write + ?Sized> AkaiTextClient<'_, P> {
 
     /// Append one independent mono channel in an exclusive batch. Start with
     /// `prepare_split_mono_append`, reuse the same plan on the same sampler,
-    /// and call `verify_split_batch` before using the imported channels. Each
+    /// and call `verify_split_batch` (metadata) or `finish_split_batch_scp1`
+    /// (metadata and PCM) before using the imported channels. Each
     /// append checks the live list, vacant slot, capacity and new header; the
     /// resident stereo header checks are deferred to the end of the batch.
     /// A later upload can shift a previously returned slot. After verification,
@@ -182,7 +198,66 @@ impl<P: Read + Write + ?Sized> AkaiTextClient<'_, P> {
         for (index, _) in &mut plan.native_headers {
             *index += usize::from(slot <= *index);
         }
+        for (index, _) in &mut plan.batch_uploads {
+            *index += usize::from(slot <= *index);
+        }
+        plan.batch_uploads.push((slot, pcm.len()));
         Ok(result)
+    }
+
+    /// Finish one or more `append_split_batch_fast` uploads with full PCM comparison.
+    /// Supply every (name, PCM16LE) pair in append order, not final slot order.
+    /// This consumes the text client: drop DTR and close after success or error.
+    /// A failure does not undo any writes. Never retry an upload automatically.
+    pub fn finish_split_batch_scp1(
+        self,
+        plan: &PreparedSplitAppend,
+        sources: &[(&str, &[u8])],
+        window: crate::PcmReadWindow,
+    ) -> io::Result<()> {
+        let config = crate::Scp1Config {
+            pcm_read_window: window,
+            ..crate::Scp1Config::default()
+        };
+        self.finish_split_batch_scp1_with_config(plan, sources, config)
+    }
+
+    /// Like [`Self::finish_split_batch_scp1`], with the SCP1 probe order,
+    /// request window and read pipeline selected before the switch. Use
+    /// [`crate::Scp1Config::compatibility`] for the previous behavior.
+    pub fn finish_split_batch_scp1_with_config(
+        mut self,
+        plan: &PreparedSplitAppend,
+        sources: &[(&str, &[u8])],
+        config: crate::Scp1Config,
+    ) -> io::Result<()> {
+        self.check_split_connection()?;
+        if sources.is_empty()
+            || sources.len() != plan.batch_uploads.len()
+            || plan
+                .batch_uploads
+                .iter()
+                .zip(sources)
+                .any(|(&(slot, len), &(name, pcm))| {
+                    plan.entries[slot].name != name || pcm.len() != len
+                })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected the complete batch in append order with matching names and PCM lengths",
+            ));
+        }
+        self.verify_split_batch(plan)?;
+        let mut scp1 = crate::Scp1Client::connect_hybrid_with_config(self.port, 6, config)?;
+        for (&(slot, _), &(name, pcm)) in plan.batch_uploads.iter().zip(sources) {
+            scp1.verify_pcm(slot as u8, 0, pcm).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("verify {name} at slot {slot}: {error}"),
+                )
+            })?;
+        }
+        Ok(())
     }
 
     /// Verify the final inventory and the pre-existing native stereo headers.
@@ -389,17 +464,7 @@ impl<P: Read + Write + ?Sized> AkaiTextClient<'_, P> {
             }
             let mut readback_pcm = Duration::ZERO;
             if matches!(readback, PcmReadback::Verify) {
-                let mut window = vec![0; 2 * TIMED_PCM_WINDOW_FRAMES];
-                for (index, expected) in pcm.chunks(2 * TIMED_PCM_WINDOW_FRAMES).enumerate() {
-                    let offset = index * TIMED_PCM_WINDOW_FRAMES;
-                    let actual = &mut window[..expected.len()];
-                    readback_pcm += read_timed_pcm_window(self.port, slot, offset as u32, actual)?;
-                    if actual != expected {
-                        return Err(invalid(format!(
-                            "uploaded PCM differs on readback from frame {offset}"
-                        )));
-                    }
-                }
+                readback_pcm = verify_timed_pcm(self.port, slot, pcm, plan.readback_request_bytes)?;
             }
             if !batch && !plan.native_headers.is_empty() {
                 if self.split_names()? != names {
@@ -502,6 +567,8 @@ impl<P: Read + Write + ?Sized> AkaiTextClient<'_, P> {
         }
         let max_frames = self.checked_append_capacity(&names)?;
         Ok(PreparedSplitAppend {
+            batch_uploads: Vec::new(),
+            readback_request_bytes: 2 * TIMED_PCM_WINDOW_FRAMES,
             names,
             entries,
             max_frames,
@@ -524,5 +591,40 @@ impl<P: Read + Write + ?Sized> AkaiTextClient<'_, P> {
             ));
         }
         Ok(max_frames)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn bad_batch_sources_cannot_trigger_a_protocol_switch() {
+        let plan = PreparedSplitAppend {
+            names: vec![encode_name("A").unwrap()],
+            entries: vec![SampleListEntry {
+                slot: 0,
+                name: "A".into(),
+            }],
+            max_frames: 1,
+            readback_request_bytes: 16_384,
+            standalone_mono: true,
+            native_headers: vec![],
+            batch_uploads: vec![(0, 2)],
+        };
+        let cases: &[&[(&str, &[u8])]] = &[&[], &[("B", &[0, 0])], &[("A", &[0])]];
+        for sources in cases {
+            let mut port = Cursor::new(Vec::new());
+            let text = AkaiTextClient {
+                port: &mut port,
+                failed: false,
+            };
+            let error = text
+                .finish_split_batch_scp1(&plan, sources, crate::PcmReadWindow::KiB512)
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(port.into_inner().is_empty());
+        }
     }
 }

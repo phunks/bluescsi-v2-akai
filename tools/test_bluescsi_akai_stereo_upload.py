@@ -9,6 +9,23 @@ import bluescsi_akai_stereo_upload as stereo
 
 
 class StereoUploadTest(unittest.TestCase):
+    def test_short_riff_size_only_recovers_complete_data_chunk(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "loop.wav"
+            pcm = bytes(range(64))
+            with wave.open(str(path), "wb") as wav:
+                wav.setparams((1, 2, 44100, 0, "NONE", "not compressed"))
+                wav.writeframes(pcm)
+            raw = bytearray(path.read_bytes())
+            struct.pack_into("<I", raw, 4, len(raw) - 12)
+            path.write_bytes(raw)
+            self.assertEqual(stereo.read_wav(path, 1), (44100, 32, pcm))
+            self.assertEqual(path.read_bytes(), raw)
+            for broken in (raw[:-4], raw[:-1], raw + b"extra"):
+                path.write_bytes(broken)
+                with self.assertRaisesRegex(ValueError, "Truncated WAV"):
+                    stereo.read_wav(path, 1)
+
     def setUp(self):
         self.names = stereo.stereo_names(Path("pair.wav"))
         self.channels = (b"\x01\x80\x02\x00", b"\xff\x7f\xff\xff")

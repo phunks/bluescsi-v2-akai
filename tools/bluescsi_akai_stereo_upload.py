@@ -23,13 +23,25 @@ def stereo_names(path, base=None):
 
 
 def read_wav(path, required_channels, *, rates=(22050, 44100)):
-    with wave.open(str(path), "rb") as wav:
+    with open(path, "rb") as source, wave.open(source, "rb") as wav:
         channels, width, rate, frames, *_ = wav.getparams()
         if channels != required_channels or width != 2 or rate not in rates or not 1 <= frames <= 0xffffff:
             layout = "stereo" if required_channels == 2 else "mono"
             raise ValueError(f"Use {layout} 16-bit PCM WAV at {' or '.join(map(str, rates))} Hz, with 1–16777215 frames")
+        start = source.tell()
+        expected = channels * width * frames
         data = wav.readframes(frames)
-        if len(data) != channels * width * frames:
+        # Some sample libraries omit the four WAVE bytes from the RIFF size.
+        # Recover only if the declared data chunk ends exactly at physical EOF.
+        if len(data) == expected - 4 and source.seek(0, 2) == start + expected:
+            source.seek(4)
+            riff_size = int.from_bytes(source.read(4), "little")
+            source.seek(start - 8)
+            if (riff_size + 12 == start + expected
+                    and source.read(8) == b"data" + expected.to_bytes(4, "little")):
+                source.seek(start + len(data))
+                data += source.read(4)
+        if len(data) != expected:
             raise ValueError(f"Truncated WAV: {path}")
     return rate, frames, data
 

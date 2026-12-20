@@ -14,11 +14,17 @@ DISCARD_IN_FLAG = 16
 FULL_DISCARD_FLAG = 32
 DISCARD_IN_CAP = 32
 PCM_IN_FLAG = 64
+FULL_IN_FLAG = 0x80
+PCM_64_FLAGS = PCM_IN_FLAG | FULL_IN_FLAG
 PCM_IN_CHUNK = 2048
 PCM_IN_TAG = int.from_bytes(b"CPI1", "little")
 PCM_IN_32_TAG = int.from_bytes(b"CP32", "little")
+PCM_IN_64_TAG = int.from_bytes(b"CP64", "little")
 MAX_PCM_DATA_IN = 32768
-PCM_IN_LIMITS = {PCM_IN_TAG: MAX_WIDE_DATA_IN, PCM_IN_32_TAG: MAX_PCM_DATA_IN}
+MAX_PCM_64_DATA_IN = 65536
+PCM_64_READ_CDB = bytes.fromhex("0e0001000080")
+PCM_IN_LIMITS = {PCM_IN_TAG: MAX_WIDE_DATA_IN, PCM_IN_32_TAG: MAX_PCM_DATA_IN,
+                 PCM_IN_64_TAG: MAX_PCM_64_DATA_IN}
 MAX_DATA_OUT = 8192
 LARGE_DATA_OUT = 65536
 LARGE_FLAG = 2
@@ -60,17 +66,24 @@ class Command:
     def _is_bulk_read(self):
         return len(self.cdb) == 6 and self.cdb[0] == 0x0e and self.cdb[5] == 0x80 and self.data_in > 0
 
+    def _is_full_pcm_read(self):
+        return self.pcm_in and self.data_in == MAX_PCM_64_DATA_IN
+
     def encode(self, tag):
         size = len(self.data_out)
         large = size > MAX_DATA_OUT
-        in_limit = MAX_PCM_DATA_IN if self.pcm_in else MAX_WIDE_DATA_IN
+        in_limit = MAX_PCM_64_DATA_IN if self.pcm_in else MAX_WIDE_DATA_IN
+        pcm_full = self._is_full_pcm_read()
+        pcm_valid = (self.cdb == PCM_64_READ_CDB and not self.data_out) if pcm_full else (
+            self._is_bulk_read() and 1 <= self.data_in <= MAX_PCM_DATA_IN
+            and int.from_bytes(self.cdb[2:5], "big") == self.data_in)
+        in16 = 0 if pcm_full else self.data_in
         if (not 0 <= self.target <= 7 or not 0 <= self.data_in <= in_limit
                 or size > LARGE_DATA_OUT or (self.data_in and self.data_out) or (large and self.after_good)
                 or (self.stream_data_out and not large)
                 or (self.pio_data_out and not self.stream_data_out)
                 or (self.full_discard and not self.discard_in)
-                or (self.pcm_in and (self.discard_in or not self._is_bulk_read()
-                                     or int.from_bytes(self.cdb[2:5], "big") != self.data_in))
+                or (self.pcm_in and (self.discard_in or not pcm_valid))
                 or (self.discard_in and not self._is_bulk_read())
                 or (self.cdb and not 6 <= len(self.cdb) <= 16)
                 or (not self.cdb and (self.target or self.data_in or self.data_out or self.after_good))):
@@ -81,8 +94,8 @@ class Command:
         if self.discard_in:
             flags |= DISCARD_IN_FLAG | (FULL_DISCARD_FLAG if self.full_discard else 0)
         if self.pcm_in:
-            flags |= PCM_IN_FLAG
-        return REQUEST.pack(b"SCP1", tag, self.target, len(self.cdb), self.data_in,
+            flags |= PCM_IN_FLAG | (FULL_IN_FLAG if pcm_full else 0)
+        return REQUEST.pack(b"SCP1", tag, self.target, len(self.cdb), in16,
                             size & 0xffff, flags) + self.cdb + self.data_out
 
 
@@ -162,9 +175,17 @@ class ScsiBridge:
     def supports_pcm_in(self):
         return self.max_pcm_data_in > 0
 
-    async def probe_pcm_in(self, *, extended=False):
-        await self._exchange((Command(0, b""),), 1, probe_tag=PCM_IN_32_TAG if extended else PCM_IN_TAG)
-        return self.supports_pcm_in
+    @property
+    def supports_pcm_64(self):
+        return self.max_pcm_data_in >= MAX_PCM_64_DATA_IN
+
+    async def probe_pcm_in(self, *, extended=False, full=False):
+        tag = PCM_IN_64_TAG if full else PCM_IN_32_TAG if extended else PCM_IN_TAG
+        await self._exchange((Command(0, b""),), 1, probe_tag=tag)
+        return self.supports_pcm_64 if full else self.supports_pcm_in
+
+    async def probe_pcm_64(self):
+        return await self.probe_pcm_in(full=True)
 
     async def _receive_pcm_chunks(self, header, command, tag):
         provisional = bytearray()
@@ -285,12 +306,20 @@ class ScsiBridge:
                     if command.pcm_in:
                         header, pcm = await self._receive_pcm_chunks(header, command, tag)
                     magic, actual_tag, code, status, message, reserved, size, written = REPLY.unpack(header)
+                    pcm_full = command.pcm_in and command.data_in == MAX_PCM_64_DATA_IN
+                    pcm_reply_size = None
                     if pcm_probe_limit:
-                        valid_flags = (0, PCM_IN_FLAG)
+                        valid_flags = (0, PCM_64_FLAGS) if probe_tag == PCM_IN_64_TAG else (0, PCM_IN_FLAG)
                     elif capability_probe:
                         valid_flags = (0, 1, 3, 7, 15, 23, 31, 55, 63)
                     elif command.pcm_in:
-                        valid_flags = (PCM_IN_FLAG,)
+                        if pcm_full:
+                            complete = len(pcm) == MAX_PCM_64_DATA_IN
+                            valid_flags = (PCM_64_FLAGS,) if complete else (PCM_IN_FLAG,)
+                            pcm_reply_size = 0 if complete else len(pcm)
+                        else:
+                            valid_flags = (PCM_IN_FLAG,)
+                            pcm_reply_size = len(pcm)
                     elif command.discard_in:
                         valid_flags = (DISCARD_IN_FLAG,)
                     else:
@@ -303,12 +332,12 @@ class ScsiBridge:
                             or size > command.data_in or written > len(command.data_out)
                             or (code == 0 and message != (0 if command.cdb else 0xff))
                             or (code == 0 and not command.cdb and status != 0xff)
-                            or (command.pcm_in and size != len(pcm))):
+                            or (command.pcm_in and size != pcm_reply_size)):
                         raise BridgeError(f"Invalid SCP1 response for tag {tag}: {header.hex()}")
                     if command.pcm_in:
-                        if code or status or size != command.data_in:
+                        if code or status or len(pcm) != command.data_in:
                             raise BridgeError(f"SCP1 PCM not committed: tag {tag}, result {code}, status 0x{status:02x}, "
-                                              f"in={size}/{command.data_in}")
+                                              f"in={len(pcm)}/{command.data_in}")
                         replies.append(Reply(code, status, message, bytes(pcm), written))
                     elif command.discard_in:
                         replies.append(Reply(code, status, message, b"", written, discarded=size))
@@ -322,7 +351,10 @@ class ScsiBridge:
                         if code:
                             raise BridgeError("SCP1 capability probe rejected")
                         if pcm_probe_limit:
-                            self.max_pcm_data_in = pcm_probe_limit if reserved & PCM_IN_FLAG else 0
+                            if probe_tag == PCM_IN_64_TAG:
+                                self.max_pcm_data_in = pcm_probe_limit if reserved == PCM_64_FLAGS else 0
+                            else:
+                                self.max_pcm_data_in = pcm_probe_limit if reserved & PCM_IN_FLAG else 0
                             continue
                         self.max_data_out = LARGE_DATA_OUT if reserved & LARGE_FLAG else MAX_DATA_OUT if reserved & 1 else MAX_DATA
                         self.max_data_in = MAX_WIDE_DATA_IN if reserved & WIDE_DATA_IN_CAP else MAX_DATA
