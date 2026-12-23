@@ -186,9 +186,13 @@ impl<P: Read + Write + ?Sized> Scp1Client<'_, P> {
         result
     }
 
-    /// Group uniquely named `-L`/`-R` candidates with two XL stereo tags at
-    /// their first position in LIST. Only candidate headers are read; partner
-    /// pointers are not verified. Keep the sampler inventory unchanged during the scan.
+    /// Group uniquely named fixed 12-byte `-L`/`-R` candidates at their first
+    /// position in LIST when both headers are XL with valid, distinct reciprocal
+    /// `SSPAIR` segment links in reverse LIST/segment order. The `0x03`/`0x83`
+    /// leading tag bit is a separate attribute and is not used for grouping.
+    /// Only candidate headers are read; the result is display grouping and does
+    /// not prove reciprocal Zone/SBADD links or playback. Keep the sampler
+    /// inventory unchanged during the scan.
     pub fn list_samples_grouped(&mut self) -> io::Result<Vec<GroupedSampleEntry>> {
         let entries = self.list_samples()?;
         let result = sample::group_entries(entries, |slot| self.sample_info(slot));
@@ -571,10 +575,11 @@ impl<P: Read + Write + ?Sized> Scp1Client<'_, P> {
         result
     }
 
-    /// Press and release the front-panel Single, Multi or Effects key via XL SysEx.
+    /// Press and release the front-panel Single, Multi, Sample or Effects key via XL SysEx.
     /// Use only on an idle compatible XL sampler, without concurrent panel input.
     /// Sends the mode key even if the source page is unknown or already matches.
     /// Verifies the destination; Single/Multi also verify base page and playback.
+    /// Sample confirms the displayed mode only and leaves playback unchanged.
     /// There is no SysEx ACK.
     /// If sending fails, the key may not have been released. Check the sampler and
     /// reconnect before retrying; do not assume the state is unchanged.
@@ -593,13 +598,22 @@ impl<P: Read + Write + ?Sized> Scp1Client<'_, P> {
         let (key, playback) = match mode {
             PanelMode::Single => (0, Some(PlaybackMode::Single)),
             PanelMode::Multi => (4, Some(PlaybackMode::Multi)),
+            // Matrix key 8; the destination is confirmed by readback below.
+            PanelMode::Sample => (8, None),
             PanelMode::Effects => (12, None),
-            _ => return Err(input_error("panel key requires Single, Multi or Effects")),
+            _ => return Err(input_error("panel key requires Single, Multi, Sample or Effects")),
         };
         self.ensure_connected()?;
         let result = (|| {
             self.tap_xl_panel_key(key)?;
-            let state = self.panel_state()?;
+            let state = if mode == PanelMode::Sample {
+                crate::PanelState {
+                    mode: self.panel_mode()?,
+                    page_word: None,
+                }
+            } else {
+                self.panel_state()?
+            };
             if state.mode != mode || (playback.is_some() && !state.is_mode_switch_base()) {
                 return Err(invalid(format!(
                     "panel key {mode:?}: unexpected readback {state:?}"
@@ -1247,7 +1261,8 @@ impl<P: Read + Write + ?Sized> Scp1Client<'_, P> {
     }
 
     /// Run related SysEx requests in one MIDI mode session. A transport error
-    /// prevents all further sends, including mode cleanup.
+    /// prevents all further sends, including mode cleanup. Raw MIDI note SEND
+    /// failures leave note cleanup available inside the closure.
     pub fn midi_session<T>(
         &mut self,
         run: impl FnOnce(&mut MidiSession<'_, '_, P>) -> io::Result<T>,
@@ -1472,6 +1487,38 @@ impl MetadataRequest {
 }
 
 impl<P: Read + Write + ?Sized> MidiSession<'_, '_, P> {
+    fn send_note(&mut self, message: [u8; 3], require_connected: bool) -> io::Result<()> {
+        if self.interrupted {
+            return Err(invalid("sampler SysEx exchange was interrupted"));
+        }
+        if require_connected {
+            self.client.ensure_connected()?;
+        }
+        // Raw non-bulk SEND has no queued SysEx reply. Keep an uncertain SEND
+        // failure from poisoning the session so Note Off cleanup can still be
+        // attempted inside the same scoped MIDI closure.
+        self.client
+            .control_request(cdb(0x0c, message.len(), false), &message, &mut [])
+    }
+
+    /// Send a raw MIDI Note On message. `channel` is 1-based; `note` and
+    /// `velocity` are 7-bit values, and velocity must be nonzero.
+    pub fn note_on(&mut self, channel: u8, note: u8, velocity: u8) -> io::Result<()> {
+        if !(1..=16).contains(&channel) || note > 127 || velocity == 0 || velocity > 127 {
+            return Err(input_error("invalid MIDI Note On message"));
+        }
+        self.send_note([0x90 | (channel - 1), note, velocity], true)
+    }
+
+    /// Send a raw MIDI Note Off message. `channel` is 1-based; `note` and
+    /// `velocity` are 7-bit values, including zero.
+    pub fn note_off(&mut self, channel: u8, note: u8, velocity: u8) -> io::Result<()> {
+        if !(1..=16).contains(&channel) || note > 127 || velocity > 127 {
+            return Err(input_error("invalid MIDI Note Off message"));
+        }
+        self.send_note([0x80 | (channel - 1), note, velocity], false)
+    }
+
     /// Send a read-only metadata request and return the raw SysEx reply frame
     /// for the caller to decode.
     pub fn read_metadata_frame(&mut self, request: MetadataRequest) -> io::Result<Vec<u8>> {

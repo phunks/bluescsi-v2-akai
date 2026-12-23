@@ -21,7 +21,7 @@ def parse_sample(reply, index):
 
 
 def parse_sample_header(data, index):
-    # Native stereo samples observed on XL have block tag 0x83, not 0x03.
+    # XL sample headers may use tag 0x83 (bit 7 set); it is not a stereo flag.
     if len(data) < 86 or data[16] > 4 or not (
             data[0] == 0x03 or (len(data) == 192 and data[0] == 0x83 and data[15] == 0x80)):
         raise ValueError("Invalid AKAI sample header")

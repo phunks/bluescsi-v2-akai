@@ -19,6 +19,12 @@ static unsigned streamBytes, streamReads, streamRequests, failStreamRequest;
 static unsigned failAfterBlocks;
 static bool earlyOverlap;
 static bool streamOverlap, bulkReadMode;
+static bool modernInquiry;
+static const uint8_t legacyInquiry[11] = {0xc7, 0, 0, 0, 6, 1, 0x48, 0x10, 0x34, 0x0d, 7};
+static const uint8_t standardInquiry[36] = {
+    0x03, 0x00, 0x01, 0x01, 0x20, 0x00, 0x00, 0x00, 0x41, 0x4b, 0x41, 0x49, 0x20, 0x45, 0x4d, 0x49,
+    0x43, 0x44, 0x33, 0x30, 0x30, 0x30, 0x58, 0x4c, 0x20, 0x53, 0x41, 0x4d, 0x50, 0x4c, 0x45, 0x52,
+    0x32, 0x2e, 0x30, 0x30};
 
 #define BLUE_FW_VERSION "2026.08.18-dev"
 #define AKAI_PATCH_ID "0123456789abcdef0123456789abcdef01234567"
@@ -69,6 +75,20 @@ static int scsiInitiatorRunCommand(int target, const uint8_t *cdb, size_t cdbSiz
     assert(target == 6 && cdbSize == 6 && strict);
     ++scsiCommands;
     if (service) service(context);
+    if (cdb[0] == 0x12)
+    {
+        constexpr uint8_t read11[6] = {0x12, 0, 0, 0, 0x0b, 0};
+        constexpr uint8_t read36[6] = {0x12, 0, 0, 0, 0x24, 0};
+        if (cdb[4] == 0x24)
+        {
+            assert(!memcmp(cdb, read36, 6) && inLen == 36 && modernInquiry);
+            memcpy(in, standardInquiry, 36);
+            return 0;
+        }
+        assert(!memcmp(cdb, read11, 6) && inLen == 11);
+        memcpy(in, modernInquiry ? standardInquiry : legacyInquiry, 11);
+        return 0;
+    }
     if (cdb[0] == 9)
     {
         if (cdb[2])
@@ -232,6 +252,14 @@ int main()
     assert(run("CANCELCAPS\nCANCEL\n") == "AKAI-TRANSFER-CANCEL-1\nOK IDLE\n");
     assert(run("CANCEL\n", 6) == "ERR initiator-id-must-be-7\n");
     assert(!disables && !cancels);
+    assert(run("INQUIRY\n") == "OK c700000006014810340d07\n");
+    modernInquiry = true;
+    assert(run("INQUIRY\n") == "OK 0300010120000000414b414920454d49434433303030584c2053414d504c4552322e3030\n");
+    const unsigned beforeInquiryReject = scsiCommands;
+    assert(run("INQUIRY\n", 6) == "ERR initiator-id-must-be-7\n");
+    assert(scsiCommands == beforeInquiryReject);
+    modernInquiry = false;
+    scsiCommands = requests = acks = cancels = disables = bulkBlocks = 0;
 
     const std::string header = "HDR f07e00010000101331010001000000000000007ff7\n"; // 128 frames at 44.1 kHz.
     const std::string data = "DAT f07e000200" + std::string(240, '0') + "7cf7\n";
@@ -239,6 +267,7 @@ int main()
     assert(run(data) == "ACK\n");
     const unsigned beforeVersion = scsiCommands;
     assert(run("FWVER\n") == "ERR transfer-active\n");
+    assert(run("INQUIRY\n") == "ERR transfer-active\n");
     assert(run("SCP1BEGIN\n", 7, true, &scp1) == "ERR transfer-active\n" && !scp1);
     assert(scsiCommands == beforeVersion);
     expectedCancelSequence = 1;
@@ -246,8 +275,8 @@ int main()
     expectedCancelSequence = 0;
     assert(cancels == 1 && disables == 1);
     assert(run(data) == "ERR sds-header -6\n");
-    assert(run("BHDR 0001080044ac" + std::string(8192, '0') + "\nCANCEL\n")
-           == "ACK\nOK CANCELLED\n"); // 2049 frames; cancel queued before the ACK is read.
+    assert(run("BHDR 0001080044ac" + std::string(8192, '0') + "\nINQUIRY\nCANCEL\n")
+           == "ACK\nERR transfer-active\nOK CANCELLED\n"); // 2049 frames; INQUIRY rejected before queued cancel.
     assert(bulkBlocks == 1 && cancels == 1 && disables == 2);
     assert(run("BDAT 0000\n") == "ERR bulk-input; disable 0\n");
 

@@ -280,6 +280,7 @@ Cancellation never deletes or rolls back a Sample. An interrupted upload can lea
 | --- | --- |
 | `LIST` | List RAM samples. |
 | `STAT` | Query sampler status (`INFOCAPS` returns `AKAI-INFO-1`). |
+| `INQUIRY` | Read fixed 11-byte and, when the standard prefix matches, 36-byte SCSI INQUIRY data from sampler ID 6. |
 | `MODE` | Read the current front-panel mode without switching it. |
 | `MODEPAGE` | Read the raw XL panel page word without switching the panel. |
 | `MODEFLAGS` | Read raw diagnostic `dword[51]` without changing the panel. |
@@ -296,6 +297,8 @@ Cancellation never deletes or rolls back a Sample. An interrupted upload can lea
 List indices are zero-based. Metadata payloads are AKAI SysEx bytes represented as hex. For `PCM` and `BPCM`, `ii` is the Sample list index, `oooooooo` is the four-byte big-endian start frame, and `cccc` is the two-byte big-endian frame count. Check `LIST` and `SDAT` first and request only frames within the sample. For example, `PCM 00000000000001` requests one frame starting at frame 0 of Sample index 0.
 
 `PCM` returns signed 16-bit little-endian PCM bytes as hex. `BPCM` requires `InitiatorAkaiBulkRead=true` in `[SCSI]`. It returns the raw byte order from the sampler, so compare against SDS on the target sampler and OS before assuming the same byte order. Bulk read does not return partial data, retry, or fall back to SDS.
+
+`INQUIRY` takes no arguments and requires no additional INI flag. It requires Initiator ID 7 and is rejected with `ERR transfer-active` while an SDS or Bulk upload, a CDB session, or a pending created-work Keygroup handoff is active. Otherwise it sends at most two fixed six-byte CDBs to sampler ID 6: `12 00 00 00 0b 00` for 11 bytes, then `12 00 00 00 24 00` for 36 bytes only if the first reply begins with `03 00 01 01 20 00 00 00 41 4b 41`. Success is `OK <lowercase hex>` followed by LF, containing the 11-byte reply or the full 36-byte reply. A SCSI or transport failure returns `ERR inquiry-status <status>`. It does not change sampler mode, issue writes, or disable Bulk mode.
 
 `MODE` sends `RMISCDATA` (`0x33`) to read byte bank `1`, index `91` (`0x5b`), offset `0`, count `1`. A validated `MISCDATA` (`0x34`) response is returned as `OK <SysEx hex>`, with the value encoded low nibble first. Values `0`, `1`, `2`, `3` are Single, Single + Edit, Multi, Multi + Edit respectively. Higher values are not classified as Single or Multi. An unsupported or malformed reply is an error, not a mode. No mode-register write or additional INI flag is required. This mapping is for the XL-style panel; verify it against the panel when using another model or OS.
 

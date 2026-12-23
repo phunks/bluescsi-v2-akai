@@ -117,6 +117,89 @@ pub fn sample_headers(x: &mut Exchange<'_>, names: &[String]) -> Result<Vec<Vec<
         .collect()
 }
 
+fn fixed_partner_name(header: &[u8]) -> bool {
+    header.get(3..15).is_some_and(|name| {
+        name[10] == 0x27 && matches!(name[11], 0x16 | 0x1c)
+    })
+}
+
+fn legacy_delete_block_reason(header: &[u8]) -> Option<&'static str> {
+    if header.first().is_some_and(|tag| tag & 0x80 != 0) {
+        return Some("XL tag bit7/0x83");
+    }
+    if header.len() == 192
+        && header[15] == 0x80
+        && !matches!([header[136], header[137]], [0, 0] | [0xff, 0xff])
+    {
+        return Some("SSPAIR/0xfffe");
+    }
+    fixed_partner_name(header).then_some("fixed partner name")
+}
+
+fn guard_legacy_delete(names: &[String], headers: &[Vec<u8>]) -> Result<()> {
+    for (name, header) in names.iter().zip(headers) {
+        if let Some(reason) = legacy_delete_block_reason(header) {
+            return Err(format!(
+                "Default sample deletion refused for {name:?}: resident catalog has {reason}; use Change::DeleteXlSample only where safe; no SDEL sent"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn verify_delete_readback(
+    x: &mut Exchange<'_>,
+    names: &[String],
+    headers: &[Vec<u8>],
+    programs: &[String],
+    tree: &ProgramTree,
+) -> Result<()> {
+    require(
+        sample_list(x)? == names
+            && sample_headers(x, names)? == headers
+            && program_names(x)? == programs
+            && program_tree(x, programs)? == tree.as_slice(),
+        "Sample deletion readback mismatch",
+    )
+}
+
+fn verify_delete_memory(x: &mut Exchange<'_>, free: &mut u32) -> Result<()> {
+    let after = memory(&x("STAT")?)?.1;
+    require(after > *free, "Sample RAM did not increase")?;
+    *free = after;
+    Ok(())
+}
+
+fn sample_referenced(tree: &ProgramTree, raw_name: &[u8; 12]) -> Result<bool> {
+    for (_, groups) in tree {
+        for group in groups {
+            require(group.len() == 192, "Invalid Program tree")?;
+            for at in crate::program::ZONE_OFFSETS {
+                if &group[at..at + 12] == raw_name {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn split_channel_base(name: &str) -> Option<(&str, u8)> {
+    let (base, side) = name.rsplit_once('-')?;
+    match side {
+        "L" => Some((base.trim_end(), 0)),
+        "R" => Some((base.trim_end(), 1)),
+        _ => None,
+    }
+}
+
+fn stereo_pair_base(left: &str, right: &str) -> Option<String> {
+    let (left_base, left_side) = split_channel_base(left)?;
+    let (right_base, right_side) = split_channel_base(right)?;
+    (left_side != right_side && left_base.eq_ignore_ascii_case(right_base))
+        .then(|| left_base.to_owned())
+}
+
 /// Each variant carries the preflight images needed to verify a single change.
 pub enum Change {
     Multi {
@@ -137,6 +220,20 @@ pub enum Change {
         tree: ProgramTree,
         free: u32,
         indices: Vec<usize>,
+    },
+    /// Delete an XL mono sample or stereo pair by base name when no Program
+    /// references it. Rejects Program-referenced targets first, then requires a
+    /// lazy `INQUIRY` mixed-tag check if any resident header has the exact `0x83`
+    /// leading tag; a query error, unsupported command or negative result refuses
+    /// the deletion and sends no SDEL then. CD3000XL mixed 0x03/0x83 tag support
+    /// is ROM-based and has not been hardware tested.
+    DeleteXlSample {
+        names: Vec<String>,
+        headers: Vec<Vec<u8>>,
+        programs: Vec<String>,
+        tree: ProgramTree,
+        free: u32,
+        name: String,
     },
     RenameSample {
         index: usize,
@@ -256,26 +353,226 @@ impl Change {
                         && indices.iter().all(|&i| i < names.len() && i <= 255),
                     "Invalid Sample deletion",
                 )?;
+                require(
+                    sample_list(x)? == names && sample_headers(x, &names)? == headers,
+                    "Sample list or headers changed before deletion; no deletion sent",
+                )?;
+                guard_legacy_delete(&names, &headers)?;
                 let mut verified = Vec::new();
                 for i in indices {
                     let target = names.remove(i);
                     headers.remove(i);
                     let result = (|| -> Result<()> {
                         send(x, "SDEL", &[i as u8])?;
-                        require(
-                            sample_list(x)? == names
-                                && sample_headers(x, &names)? == headers
-                                && program_names(x)? == programs
-                                && program_tree(x, &programs)? == tree,
-                            "Sample deletion readback mismatch",
-                        )?;
-                        let after = memory(&x("STAT")?)?.1;
-                        require(after > free, "Sample RAM did not increase")?;
-                        free = after;
+                        verify_delete_readback(x, &names, &headers, &programs, &tree)?;
+                        verify_delete_memory(x, &mut free)?;
                         Ok(())
                     })();
                     result.map_err(|error| format!("Deleting {target}: {error}; verified deletions: {}. No further deletions sent", if verified.is_empty() { "none".into() } else { verified.join(", ") }))?;
                     verified.push(target);
+                }
+                Ok(())
+            }
+            Self::DeleteXlSample {
+                mut names,
+                mut headers,
+                programs,
+                tree,
+                mut free,
+                name,
+            } => {
+                require(
+                    !name.is_empty() && names.len() == headers.len() && names.len() <= 256,
+                    "Invalid XL Sample deletion",
+                )?;
+                require(
+                    sample_list(x)? == names && sample_headers(x, &names)? == headers,
+                    "Sample list or headers changed before deletion; no deletion sent",
+                )?;
+                let encoded: Vec<[u8; 12]> = names
+                    .iter()
+                    .map(|n| crate::sysex::encode_name(n).map_err(|e| e.to_string()))
+                    .collect::<Result<_>>()?;
+                let pairs = crate::sample::xl_catalog_pairs(&encoded, &headers)
+                    .map_err(|e| e.to_string())?;
+                require(
+                    pairs
+                        .iter()
+                        .all(|&(a, b)| a < names.len() && b < names.len() && a != b),
+                    "Invalid XL stereo pair catalog",
+                )?;
+                let mut paired = vec![false; names.len()];
+                for &(a, b) in &pairs {
+                    require(
+                        !paired[a] && !paired[b],
+                        "Invalid overlapping XL stereo pair catalog",
+                    )?;
+                    paired[a] = true;
+                    paired[b] = true;
+                }
+                let mut pair_target = None;
+                let mut paired_side_name = false;
+                for &(a, b) in &pairs {
+                    let base = stereo_pair_base(names[a].as_str(), names[b].as_str()).ok_or_else(|| {
+                        format!(
+                            "Unsupported XL stereo pair names {:?}/{:?}",
+                            names[a], names[b]
+                        )
+                    })?;
+                    if base.eq_ignore_ascii_case(&name) {
+                        require(
+                            pair_target.is_none(),
+                            format!("Ambiguous XL stereo base name {name:?}; no deletion sent"),
+                        )?;
+                        pair_target = Some((a, b));
+                    }
+                    if names[a].eq_ignore_ascii_case(&name)
+                        || names[b].eq_ignore_ascii_case(&name)
+                    {
+                        paired_side_name = true;
+                    }
+                }
+                require(
+                    !paired_side_name,
+                    format!(
+                        "Specify the XL stereo base name {name:?}, not one channel; no deletion sent"
+                    ),
+                )?;
+                let mono: Vec<usize> = names
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, n)| {
+                        (!paired[i] && n.eq_ignore_ascii_case(&name)).then_some(i)
+                    })
+                    .collect();
+                require(
+                    pair_target.is_none() || mono.is_empty(),
+                    format!(
+                        "Ambiguous resident name {name:?}: both a mono Sample and a stereo base exist; no deletion sent"
+                    ),
+                )?;
+                require(
+                    mono.len() <= 1,
+                    format!("Ambiguous resident name {name:?}; no deletion sent"),
+                )?;
+                let target_indices = match (pair_target, mono.first()) {
+                    (Some((a, b)), None) => vec![a, b],
+                    (None, Some(&i)) => vec![i],
+                    _ => {
+                        let one_sided = names.iter().enumerate().any(|(i, n)| {
+                            !paired[i]
+                                && split_channel_base(n)
+                                    .is_some_and(|(base, _)| base.eq_ignore_ascii_case(&name))
+                        });
+                        return Err(if one_sided {
+                            format!(
+                                "Incomplete or one-sided XL stereo channel {name:?}; no deletion sent"
+                            )
+                        } else {
+                            format!("No resident item named {name:?}")
+                        });
+                    }
+                };
+                let target_raw: Vec<([u8; 12], String)> = target_indices
+                    .iter()
+                    .map(|&i| {
+                        let raw = headers[i]
+                            .get(3..15)
+                            .ok_or("Invalid XL Sample header")?
+                            .try_into()
+                            .map_err(|_| "Invalid XL Sample header".to_string())?;
+                        Ok((raw, names[i].clone()))
+                    })
+                    .collect::<Result<_>>()?;
+                for (raw, display) in &target_raw {
+                    require(
+                        !sample_referenced(&tree, raw)?,
+                        format!(
+                            "Sample {display:?} is referenced by a Program Zone; no deletion sent"
+                        ),
+                    )?;
+                }
+                crate::sample::reject_resident_xl_83(
+                    names.iter().map(String::as_str),
+                    &headers,
+                    "no deletion sent",
+                    || x("INQUIRY").map(|raw| crate::inquiry::permits_mixed(&raw)),
+                )
+                .map_err(|e| e.to_string())?;
+                let mut target_order = target_indices;
+                target_order.sort_unstable_by(|a, b| b.cmp(a));
+                let target_names: Vec<String> =
+                    target_order.iter().map(|&i| names[i].clone()).collect();
+                let mut verified = Vec::new();
+                for (step, target) in target_names.iter().enumerate() {
+                    let slot = names
+                        .iter()
+                        .position(|n| n == target)
+                        .ok_or_else(|| format!("Sample {target:?} is missing before deletion"))?;
+                    let slot_u8 = u8::try_from(slot).map_err(|_| "Unsupported Akai slot")?;
+                    let display = names[slot].clone();
+                    let result = (|| -> Result<()> {
+                        require(
+                            program_names(x)? == programs
+                                && program_tree(x, &programs)? == tree,
+                            format!(
+                                "Program state changed before deleting {target:?}; no deletion sent"
+                            ),
+                        )?;
+                        send(x, "SDEL", &[slot_u8])?;
+                        let mut next_names = names.clone();
+                        let mut next_headers = headers.clone();
+                        next_names.remove(slot);
+                        next_headers.remove(slot);
+                        if step == 0 && target_names.len() == 2 {
+                            let partner = target_names.get(1).ok_or("Missing stereo partner")?;
+                            let at = next_names
+                                .iter()
+                                .position(|n| n == partner)
+                                .ok_or("Stereo partner missing after deletion")?;
+                            let header =
+                                next_headers.get_mut(at).ok_or("Missing stereo partner header")?;
+                            require(header.len() == 192, "Invalid stereo partner header")?;
+                            header[136..138].copy_from_slice(&[0xff, 0xff]);
+                        }
+                        let live_names = sample_list(x)?;
+                        require(
+                            live_names == next_names,
+                            "Sample deletion readback mismatch",
+                        )?;
+                        let live_headers = sample_headers(x, &live_names)?;
+                        require(
+                            live_headers == next_headers,
+                            "Sample deletion readback mismatch",
+                        )?;
+                        if step == 0 && target_names.len() == 2 {
+                            let partner = target_names.get(1).ok_or("Missing stereo partner")?;
+                            let matches: Vec<usize> = live_names
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, n)| (n == partner).then_some(i))
+                                .collect();
+                            require(
+                                matches.len() == 1,
+                                "Stereo partner missing or ambiguous after deletion",
+                            )?;
+                            require(
+                                live_headers[matches[0]].get(136..138) == Some(&[0xff, 0xff]),
+                                "Stereo partner SSPAIR did not become 0xffff",
+                            )?;
+                        }
+                        require(
+                            program_names(x)? == programs
+                                && program_tree(x, &programs)? == tree,
+                            "Sample deletion readback mismatch",
+                        )?;
+                        verify_delete_memory(x, &mut free)?;
+                        names = live_names;
+                        headers = live_headers;
+                        Ok(())
+                    })();
+                    result.map_err(|error| format!("Deleting {display}: {error}; verified deletions: {}. No further deletions sent", if verified.is_empty() { "none".into() } else { verified.join(", ") }))?;
+                    verified.push(display);
                 }
                 Ok(())
             }
@@ -355,6 +652,17 @@ impl Change {
                 indices,
             }) => {
                 require(indices.iter().all(|&i| i < names.len()), "Invalid pair")?;
+                require(
+                    matches!(
+                        Capability::parse(&x(Capability::StereoPointers2.probe())?),
+                        Some(Capability::StereoPointers1)
+                    ),
+                    format!(
+                        "Stereo pointer write requires {} and rejects {}; no SPTR sent",
+                        Capability::StereoPointers1,
+                        Capability::StereoPointers2
+                    ),
+                )?;
                 send(x, "SPTR", &args)?;
                 require(
                     sample_list(x)? == names
@@ -635,13 +943,18 @@ pub fn prepare_stereo(
         sample(x, indices[1], &names[indices[1]])?,
     ];
     let tagged = match Capability::parse(&x(Capability::StereoPointers2.probe())?) {
-        Some(Capability::StereoPointers2) => true,
+        Some(Capability::StereoPointers2) => {
+            return Err(format!(
+                "Stereo pairing requires {} and rejects {}; no SPTR sent",
+                Capability::StereoPointers1,
+                Capability::StereoPointers2
+            ));
+        }
         Some(Capability::StereoPointers1) => false,
         _ => {
             return Err(format!(
-                "Stereo pairing requires {} or {} and InitiatorAkaiStereoPointers=true",
+                "Stereo pairing requires {} and InitiatorAkaiStereoPointers=true",
                 Capability::StereoPointers1,
-                Capability::StereoPointers2
             ));
         }
     };
@@ -727,4 +1040,47 @@ pub fn prepare_stereo(
         tagged,
         canonical,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list_reply(names: &[&str]) -> Vec<u8> {
+        let mut reply = vec![0xf0, 0x47, 0, 5, 0x48, names.len() as u8, 0];
+        for name in names {
+            reply.extend(crate::sysex::encode_name(name).unwrap());
+        }
+        reply.push(0xf7);
+        reply
+    }
+
+    fn sample_raw(name: &str) -> Vec<u8> {
+        let mut raw = vec![0; 192];
+        raw[0] = 3;
+        raw[3..15].copy_from_slice(&crate::sysex::encode_name(name).unwrap());
+        raw
+    }
+
+    #[test]
+    fn stale_sample_list_sends_no_sdel() {
+        let change = Change::DeleteSamples {
+            names: vec!["A".into(), "B".into()],
+            headers: vec![sample_raw("A"), sample_raw("B")],
+            programs: Vec::new(),
+            tree: Vec::new(),
+            free: 0,
+            indices: vec![1, 0],
+        };
+        let mut commands = Vec::new();
+        let result = change.execute(&mut |command| {
+            commands.push(command.to_owned());
+            match command {
+                "LIST" => Ok(list_reply(&["B"])),
+                _ => Err(format!("Unexpected command: {command}")),
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(commands, ["LIST"]);
+    }
 }

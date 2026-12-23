@@ -434,77 +434,27 @@ fn split_right_channel_verifies_pcm_even_with_sampler_stereo_fields() {
 }
 
 #[test]
-fn split_standalone_mono_preserves_native_stereo_header_after_list_reordering() {
+fn split_prepare_rejects_native_stereo_before_any_write() {
     let (native, raw) = sample_reply([0, 0], true);
-    let mut shifted = native.clone();
-    shifted[5] = 1;
-    let mut mono_raw = raw.clone();
-    mono_raw[0] = 3;
-    mono_raw[19] = 3;
-    mono_raw[3] = 30; // TINE, distinct from SINE
-    mono_raw[26..30].copy_from_slice(&1u32.to_le_bytes());
-    mono_raw[136..138].fill(0xff);
-    let mono: Vec<_> = native[..7]
-        .iter()
-        .copied()
-        .chain(mono_raw.iter().flat_map(|b| [b & 15, b >> 4]))
-        .chain([0xf7])
-        .collect();
-    let list = |count, names: &[&[u8]]| {
-        let mut bytes = vec![0xf0, 0x47, 0, 5, 0x48, count, 0];
-        for name in names {
-            bytes.extend_from_slice(name);
-        }
-        bytes.push(0xf7);
-        bytes
-    };
-    let before = list(1, &[&raw[3..15]]);
-    let after = list(2, &[&mono_raw[3..15], &raw[3..15]]);
+    let mut list_bytes = vec![0xf0, 0x47, 0, 5, 0x48, 1, 0];
+    list_bytes.extend_from_slice(&raw[3..15]);
+    list_bytes.push(0xf7);
     let intro = b"AKAI-INFO-1\n";
-    let snapshot = text_replies(&[&before, &native, NO_SAMPLE, SAMPLE_STATUS, &before]);
+    let snapshot = text_replies(&[&list_bytes, &native, NO_SAMPLE, SAMPLE_STATUS, &list_bytes]);
     let caps = [intro.as_slice(), SPLIT_CAPS].concat();
-    let mut guard_port = Port::new([caps.as_slice(), &snapshot[intro.len()..]].concat());
-    let mut client = AkaiTextClient::connect(&mut guard_port).unwrap();
-    let err = client.prepare_split_append().unwrap_err().to_string();
-    assert!(err.contains("SINE") && err.contains("slot 0"));
-    assert!(guard_port.sent.ends_with(b"LIST\nSDAT 0000\n"));
-
-    for changed in [false, true] {
-        let mut resident = shifted.clone();
-        if changed {
-            resident[8] = 0;
-        } // Valid header but no longer native-tagged.
-        let mut reply = [
-            caps.as_slice(),
-            &snapshot[intro.len()..],
-            &snapshot[intro.len()..],
-        ]
-        .concat();
-        reply.extend(b"OK SCP1WRITE-1\n");
-        reply.extend(scp_reply(1u32.to_le_bytes(), 0, 0, 0, 0, 2));
-        reply.extend(&text_replies(&[&after, &mono])[intro.len()..]);
-        reply.extend(b"OK\n\x01\x02DONE PCM_US 1\n");
-        reply.extend(&text_replies(&[&after, &resident])[intro.len()..]);
-        if !changed {
-            reply.extend(b"PCM_US 2\n");
-        }
-        let mut port = Port::new(reply);
+    for mono in [false, true] {
+        let mut port = Port::new([caps.as_slice(), &snapshot[intro.len()..]].concat());
         let mut client = AkaiTextClient::connect(&mut port).unwrap();
-        let plan = client.prepare_split_mono_append().unwrap();
-        let result = client.append_split_prepared(&plan, "TINE", 44_100, &[1, 2], |_| Continue(()));
-        if changed {
-            let err = result.unwrap_err();
-            assert!(
-                err.ram_may_have_changed
-                    && err
-                        .to_string()
-                        .contains("resident stereo header changed at slot 1")
-            );
-            assert!(port.sent.ends_with(b"LIST\nSDAT 0001\n"));
+        let error = if mono {
+            client.prepare_split_mono_append().unwrap_err()
         } else {
-            assert_eq!(result.unwrap().sample.slot, 0);
-            assert!(port.sent.ends_with(b"LIST\nSDAT 0001\nSCP1PCMTIME\n"));
-        }
+            client.prepare_split_append().unwrap_err()
+        };
+        let message = error.to_string();
+        assert!(message.contains("native stereo"), "{message}");
+        assert!(message.contains("SINE") && message.contains("slot 0"), "{message}");
+        assert!(!String::from_utf8_lossy(&port.sent).contains("SCP1WRITE "));
+        assert!(port.sent.ends_with(b"LIST\nSDAT 0000\n"));
     }
 }
 
@@ -519,7 +469,7 @@ fn split_fixture_with_batch_list(batch_list: Option<&[u8]>) -> Vec<u8> {
     status[11..19].copy_from_slice(&[0, 0, 8, 0, 14, 0, 4, 0]);
     let snapshot = text_replies(&[empty, NO_SAMPLE, &status, empty]);
     let (info, snapshot) = snapshot.split_at(b"AKAI-INFO-1\n".len());
-    let prewrite = batch_list.map(|list| text_replies(&[NO_SAMPLE, &status, list]));
+    let prewrite = batch_list.map(|list| text_replies(&[list, NO_SAMPLE, &status, list]));
     let prewrite = prewrite
         .as_ref()
         .map_or(snapshot, |bytes| &bytes[info.len()..]);
@@ -550,25 +500,30 @@ fn split_batch_reuses_snapshot_but_checks_each_slot_and_final_list() {
     let mut reply = split_fixture_with_batch_list(Some(empty));
     let mut second = raw.clone();
     second[3] = 1;
-    for (slot, header) in [raw, second].iter().enumerate() {
-        if slot != 0 {
-            reply.extend(
-                &text_replies(&[NO_SAMPLE, SAMPLE_STATUS, &names])[b"AKAI-INFO-1\n".len()..],
-            );
-        }
-        names.pop();
-        names[5] += 1;
-        names.extend(&header[3..15]);
-        names.push(0xf7);
-        let packet = [
-            &[0xf0, 0x47, 0, 0x0b, 0x48, slot as u8, 0][..],
+    let packet_for = |slot: u8, header: &[u8]| {
+        [
+            &[0xf0, 0x47, 0, 0x0b, 0x48, slot, 0][..],
             &header
                 .iter()
                 .flat_map(|b| [b & 15, b >> 4])
                 .collect::<Vec<_>>(),
             &[0xf7],
         ]
-        .concat();
+        .concat()
+    };
+    let first_packet = packet_for(0, &raw);
+    for (slot, header) in [raw, second].iter().enumerate() {
+        if slot != 0 {
+            reply.extend(
+                &text_replies(&[&names, &first_packet, NO_SAMPLE, SAMPLE_STATUS, &names])
+                    [b"AKAI-INFO-1\n".len()..],
+            );
+        }
+        names.pop();
+        names[5] += 1;
+        names.extend(&header[3..15]);
+        names.push(0xf7);
+        let packet = packet_for(slot as u8, header);
         reply.extend(b"OK SCP1WRITE-1\n");
         reply.extend(scp_reply(1u32.to_le_bytes(), 0, 0, 0, 0, 2));
         reply.extend(&text_replies(&[&names, &packet])[b"AKAI-INFO-1\n".len()..]);
@@ -592,9 +547,9 @@ fn split_batch_reuses_snapshot_but_checks_each_slot_and_final_list() {
         assert_eq!(client.verify_split_batch(&plan).is_ok(), final_matches);
         let sent = String::from_utf8_lossy(&port.sent);
         assert_eq!(sent.matches("SCP1WRITECAPS\n").count(), 1);
-        assert_eq!(sent.matches("SDAT 0000\n").count(), 3);
+        assert_eq!(sent.matches("SDAT 0000\n").count(), 4);
         assert_eq!(sent.matches("SDAT 0001\n").count(), 2);
-        assert_eq!(sent.matches("LIST\n").count(), 7);
+        assert_eq!(sent.matches("LIST\n").count(), 9);
         assert!(!sent.contains("BPSRT "));
     }
 }
@@ -611,13 +566,50 @@ fn split_batch_rejects_changed_list_before_sending_write() {
         .append_split_batch_fast(&mut plan, "SINE", 44_100, &[0, 0], |_| Continue(()))
         .unwrap_err();
     assert!(!err.ram_may_have_changed);
-    assert!(err.error.to_string().contains("LIST changed"));
+    assert!(err.error.to_string().contains("LIST"), "{err}");
+    assert!(err.error.to_string().contains("nothing written"), "{err}");
     assert!(!String::from_utf8_lossy(&port.sent).contains("SCP1WRITE "));
 }
 
 #[test]
+fn split_upload_reports_duplicate_target_instead_of_only_generic_list_error() {
+    let mut duplicate = b"\xf0\x47\0\x05\x48\x02\0".to_vec();
+    duplicate.extend([29, 19, 24, 15, 10, 10, 10, 10, 10, 10, 10, 10]);
+    duplicate.extend([29, 19, 24, 15, 10, 10, 10, 10, 10, 10, 10, 10]);
+    duplicate.push(0xf7);
+    let mut reply = split_fixture();
+    reply.extend(b"OK SCP1WRITE-1\n");
+    reply.extend(scp_reply(1u32.to_le_bytes(), 0, 0, 0, 0, 2));
+    reply.extend(&text_replies(&[&duplicate])[b"AKAI-INFO-1\n".len()..]);
+    let mut port = Port::new(reply);
+    let mut client = AkaiTextClient::connect(&mut port).unwrap();
+    let plan = client.prepare_split_append().unwrap();
+    let err = client
+        .append_split_prepared_fast(&plan, "SINE", 44_100, &[0, 0], |_| Continue(()))
+        .unwrap_err();
+    assert!(err.ram_may_have_changed);
+    let message = err.to_string();
+    assert!(
+        message.contains("sample list changed unexpectedly after split upload"),
+        "{message}"
+    );
+    assert!(
+        message.contains("expected 0 slots, actual 2 slots"),
+        "{message}"
+    );
+    assert!(
+        message.contains("duplicate target \"SINE\" 2 times at slots [0, 1]"),
+        "{message}"
+    );
+}
+
+#[test]
 fn split_batch_accepts_middle_insertions_and_tracks_shifted_slots() {
-    let (native, raw) = sample_reply([1, 0], true);
+    let (_, mut raw) = sample_reply([1, 0], true);
+    raw[0] = 3;
+    raw[19] = 3;
+    raw[26..30].copy_from_slice(&1u32.to_le_bytes());
+    raw[136..138].fill(0xff);
     let mono = |first_char| {
         let mut header = raw.clone();
         header[0] = 3;
@@ -657,23 +649,40 @@ fn split_batch_accepts_middle_insertions_and_tracks_shifted_slots() {
         &text_replies(&[
             &before,
             &header_reply(0, &existing),
-            &native,
+            &header_reply(1, &raw),
             NO_SAMPLE,
             SAMPLE_STATUS,
             &before,
         ])[intro.len()..],
     );
-    for (previous, after, written) in [
+    for (index, (previous, after, written)) in [
         (&before, &after_first, &first),
         (&after_first, &after_second, &second),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        reply.extend(&text_replies(&[previous])[intro.len()..]);
+        if index == 0 {
+            reply.extend(
+                &text_replies(&[&header_reply(0, &existing), &header_reply(1, &raw)])[intro.len()..],
+            );
+        } else {
+            reply.extend(
+                &text_replies(&[
+                    &header_reply(0, &existing),
+                    &header_reply(1, &first),
+                    &header_reply(2, &raw),
+                ])[intro.len()..],
+            );
+        }
         reply.extend(&text_replies(&[NO_SAMPLE, SAMPLE_STATUS, previous])[intro.len()..]);
         reply.extend(b"OK SCP1WRITE-1\n");
         reply.extend(scp_reply(1u32.to_le_bytes(), 0, 0, 0, 0, 2));
         reply.extend(&text_replies(&[after, &header_reply(1, written)])[intro.len()..]);
         reply.extend(b"PCM_US 123\n");
     }
-    reply.extend(&text_replies(&[&after_second, &header_reply(3, &raw)])[intro.len()..]);
+    reply.extend(&text_replies(&[&after_second])[intro.len()..]);
     reply.extend(b"OK SCP1-1\n");
     reply.extend(scp_reply(*b"CP64", 255, 255, 0, 0, 0));
     reply.extend(scp_reply(*b"CP32", 255, 255, 64, 0, 0));
@@ -709,7 +718,7 @@ fn split_batch_accepts_middle_insertions_and_tracks_shifted_slots() {
     let sent = String::from_utf8_lossy(&port.sent);
     assert!(sent.contains("SCP1WRITE 02"));
     assert!(sent.contains("SCP1WRITE 03"));
-    assert!(sent.contains("LIST\nSDAT 0003\nSCP1BEGIN\n"));
+    assert!(sent.contains("LIST\nSCP1BEGIN\n"));
     let slots: Vec<_> = port
         .sent
         .windows(6)
@@ -1403,6 +1412,128 @@ fn metadata_fixture() -> AppendFixture {
     fixture
 }
 
+#[test]
+fn midi_session_note_on_and_off_send_raw_midi_and_reject_invalid_arguments() {
+    let mut fixture = metadata_fixture();
+    fixture.control(&[], 0); // Enter MIDI mode.
+    fixture.control(&[0; 3], 0); // Queue is empty.
+    for _ in 0..4 {
+        fixture.control(&[], 3); // Four note sends.
+    }
+    fixture.control(&[], 0); // Leave MIDI mode.
+    let mut port = Port::new(fixture.reply);
+    let mut client = Scp1Client::connect_metadata(&mut port, 6).unwrap();
+    client
+        .midi_session(|session| {
+            for (channel, note, velocity) in [
+                (0, 60, 100),
+                (17, 60, 100),
+                (1, 128, 100),
+                (1, 60, 0),
+                (1, 60, 128),
+            ] {
+                assert_eq!(
+                    session.note_on(channel, note, velocity).unwrap_err().kind(),
+                    io::ErrorKind::InvalidInput
+                );
+            }
+            for (channel, note, velocity) in
+                [(0, 60, 0), (17, 60, 0), (1, 128, 0), (1, 60, 128)]
+            {
+                assert_eq!(
+                    session
+                        .note_off(channel, note, velocity)
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidInput
+                );
+            }
+            session.note_on(1, 60, 100)?;
+            session.note_on(16, 127, 127)?;
+            session.note_off(1, 60, 0)?;
+            session.note_off(16, 127, 64)?;
+            Ok(())
+        })
+        .unwrap();
+    let commands = sent_commands(&port.sent[16..]); // Skip the CAP1 probe.
+    assert_eq!(commands.len(), 7);
+    assert_eq!(commands[0], (0, vec![9, 0, 1, 0, 0, 0], vec![]));
+    assert_eq!(commands[1], (0, vec![13, 0, 0, 0, 0, 0], vec![]));
+    let send = vec![12, 0, 0, 0, 3, 0];
+    assert_eq!(commands[2], (0, send.clone(), vec![0x90, 60, 100]));
+    assert_eq!(commands[3], (0, send.clone(), vec![0x9f, 127, 127]));
+    assert_eq!(commands[4], (0, send.clone(), vec![0x80, 60, 0]));
+    assert_eq!(commands[5], (0, send, vec![0x8f, 127, 64]));
+    assert_eq!(commands[6], (0, vec![9, 0, 0, 0, 0, 0], vec![]));
+    assert_eq!(port.reply.position(), port.reply.get_ref().len() as u64);
+}
+
+#[test]
+fn midi_session_note_off_and_mode_cleanup_attempt_after_uncertain_send_failure() {
+    let send = vec![12, 0, 0, 0, 3, 0];
+    let leave = vec![9, 0, 0, 0, 0, 0];
+
+    let mut fixture = metadata_fixture();
+    fixture.control(&[], 0); // Enter MIDI mode.
+    fixture.control(&[0; 3], 0); // Queue is empty.
+    fixture
+        .reply
+        .extend(scp_reply(99u32.to_le_bytes(), 0, 0, 0, 0, 3));
+    fixture.tag += 1; // Malformed SEND reply leaves Note On outcome uncertain.
+    fixture.control(&[], 3); // Note Off is still attempted.
+    fixture.control(&[], 0); // Leave MIDI mode.
+    let mut port = Port::new(fixture.reply);
+    let mut client = Scp1Client::connect_metadata(&mut port, 6).unwrap();
+    let error = client
+        .midi_session(|session| {
+            let on = session.note_on(1, 60, 127);
+            assert_eq!(
+                on.as_ref().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            session.note_off(1, 60, 0)?;
+            on?;
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    let commands = sent_commands(&port.sent[16..]); // Skip the CAP1 probe.
+    assert_eq!(commands.len(), 5);
+    assert_eq!(commands[0], (0, vec![9, 0, 1, 0, 0, 0], vec![]));
+    assert_eq!(commands[1], (0, vec![13, 0, 0, 0, 0, 0], vec![]));
+    assert_eq!(commands[2], (0, send.clone(), vec![0x90, 60, 127]));
+    assert_eq!(commands[3], (0, send.clone(), vec![0x80, 60, 0]));
+    assert_eq!(commands[4], (0, leave.clone(), vec![]));
+    assert_eq!(port.reply.position(), port.reply.get_ref().len() as u64);
+
+    let mut fixture = metadata_fixture();
+    fixture.control(&[], 0); // Enter MIDI mode.
+    fixture.control(&[0; 3], 0); // Queue is empty.
+    fixture.control(&[], 3); // Note On succeeds.
+    fixture
+        .reply
+        .extend(scp_reply(99u32.to_le_bytes(), 0, 0, 0, 0, 3));
+    fixture.tag += 1; // Uncertain Note Off is not retried.
+    fixture.control(&[], 0); // Leave MIDI mode.
+    let mut port = Port::new(fixture.reply);
+    let mut client = Scp1Client::connect_metadata(&mut port, 6).unwrap();
+    let error = client
+        .midi_session(|session| {
+            session.note_on(1, 60, 127)?;
+            session.note_off(1, 60, 0)
+        })
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    let commands = sent_commands(&port.sent[16..]); // Skip the CAP1 probe.
+    assert_eq!(commands.len(), 5);
+    assert_eq!(commands[0], (0, vec![9, 0, 1, 0, 0, 0], vec![]));
+    assert_eq!(commands[1], (0, vec![13, 0, 0, 0, 0, 0], vec![]));
+    assert_eq!(commands[2], (0, send.clone(), vec![0x90, 60, 127]));
+    assert_eq!(commands[3], (0, send, vec![0x80, 60, 0]));
+    assert_eq!(commands[4], (0, leave, vec![]));
+    assert_eq!(port.reply.position(), port.reply.get_ref().len() as u64);
+}
+
 fn scp1_sysex_requests(sent: &[u8]) -> Vec<Vec<u8>> {
     sent_commands(&sent[16..]) // Skip CAP1.
         .into_iter()
@@ -1679,6 +1810,46 @@ fn scp1_mode_key_uses_press_and_release_even_when_display_already_matches() {
 }
 
 #[test]
+fn scp1_sample_key_uses_press_and_release_and_confirms_sample_mode_only() {
+    let mut fixture = metadata_fixture();
+    panel_key_controls(&mut fixture);
+    fixture.metadata(&mode_reply(4), MODE_REQUEST.len() as u16);
+    let mut port = Port::new(fixture.reply);
+    let mut client = Scp1Client::connect_metadata(&mut port, 6).unwrap();
+    assert_eq!(
+        client.set_panel_mode(PanelMode::Sample).unwrap(),
+        PanelMode::Sample
+    );
+    let key_frame = |edge| [0xf0, 0x47, 0, 0x20, 0x48, 8, edge, 0xf7];
+    assert_eq!(
+        scp1_sysex_requests(&port.sent),
+        [&key_frame(0), &key_frame(1), MODE_REQUEST]
+    );
+    assert_eq!(port.reply.position(), port.reply.get_ref().len() as u64);
+}
+
+#[test]
+fn scp1_sample_key_rejects_unconfirmed_readback() {
+    let mut fixture = metadata_fixture();
+    panel_key_controls(&mut fixture);
+    fixture.metadata(&mode_reply(0), MODE_REQUEST.len() as u16);
+    let mut port = Port::new(fixture.reply);
+    let mut client = Scp1Client::connect_metadata(&mut port, 6).unwrap();
+    let err = client.set_panel_mode(PanelMode::Sample).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("panel key Sample"));
+    assert_eq!(
+        client.panel_mode().unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+    let key_frame = |edge| [0xf0, 0x47, 0, 0x20, 0x48, 8, edge, 0xf7];
+    assert_eq!(
+        scp1_sysex_requests(&port.sent),
+        [&key_frame(0), &key_frame(1), MODE_REQUEST]
+    );
+}
+
+#[test]
 fn scp1_mode_key_rejects_unsupported_target_and_sends_effects_key_without_source_check() {
     let mut fixture = metadata_fixture();
     panel_key_controls(&mut fixture);
@@ -1795,13 +1966,22 @@ fn grouped_list_keeps_first_position_and_only_reads_unique_name_candidates() {
     use sample_messages::{header, list};
 
     let names = list(&[
-        "A", "D-R", "C", "D-L", "M-L", "M-R", "Q-L", "Q-L", "Q-R", "X-L",
+        "A",
+        "D         -R",
+        "C",
+        "D         -L",
+        "M         -L",
+        "M         -R",
+        "Q         -L",
+        "Q         -L",
+        "Q         -R",
+        "X         -L",
     ]);
     let headers = [
-        header(3, "D-L", 0x83, 200),
-        header(1, "D-R", 0x83, 100),
-        header(4, "M-L", 0x83, 200),
-        header(5, "M-R", 0x03, 0xffff),
+        header(3, "D         -L", 0x03, 0x9048),
+        header(1, "D         -R", 0x03, 0x9054),
+        header(4, "M         -L", 0x83, 0xffff),
+        header(5, "M         -R", 0x83, 0xffff),
     ];
     let single = |slot, name: &str| {
         GroupedSampleEntry::Single(SampleListEntry {
@@ -1817,12 +1997,12 @@ fn grouped_list_keeps_first_position_and_only_reads_unique_name_candidates() {
             right_slot: 1,
         },
         single(2, "C"),
-        single(4, "M-L"),
-        single(5, "M-R"),
-        single(6, "Q-L"),
-        single(7, "Q-L"),
-        single(8, "Q-R"),
-        single(9, "X-L"),
+        single(4, "M         -L"),
+        single(5, "M         -R"),
+        single(6, "Q         -L"),
+        single(7, "Q         -L"),
+        single(8, "Q         -R"),
+        single(9, "X         -L"),
     ];
     let messages: Vec<&[u8]> = std::iter::once(names.as_slice())
         .chain(headers.iter().map(Vec::as_slice))
@@ -1856,7 +2036,7 @@ fn grouped_list_rejects_header_that_no_longer_matches_list() {
     use sample_messages::{header, list};
 
     let mut port = Port::new(text_replies(&[
-        &list(&["D-L", "D-R"]),
+        &list(&["D         -L", "D         -R"]),
         &header(0, "OTHER", 0x83, 200),
     ]));
     let mut client = AkaiTextClient::connect(&mut port).unwrap();
@@ -2753,4 +2933,1022 @@ fn writes_binary_windows_and_checks_both_offsets_before_continuing() {
     let mut port = Port::new([CAPS, b"ACK; received=8192 scsi_done=4096\n"].concat());
     assert!(upload_pcm(&mut port, 4, &name, 22050, &pcm).is_err());
     assert_eq!(port.sent, expected);
+}
+
+mod split_sample_support {
+    use super::*;
+
+    pub(super) const INTRO: &[u8] = b"AKAI-INFO-1\n";
+    pub(super) const CAPS: &[u8] = b"SCP1WRITE-1\nAKAI-BULK-STREAM-TIMED-1\n";
+    pub(super) const INQUIRY_S3200XL: &[u8] =
+        &[0xc7, 0x00, 0x00, 0x00, 0x06, 0x01, 0x48, 0x10, 0x32, 0x0c, 0x00];
+    pub(super) const INQUIRY_CD3000XL_LEGACY: &[u8] =
+        &[0xc7, 0x00, 0x00, 0x00, 0x06, 0x01, 0x48, 0x10, 0x34, 0x0d, 0x00];
+    pub(super) const INQUIRY_CD3000XL_STANDARD: &[u8] =
+        b"\x03\x00\x01\x01\x20\x00\x00\x00AKAI EMICD3000XL SAMPLER2.00";
+
+    fn septets(value: u32) -> [u8; 4] {
+        [
+            (value & 0x7f) as u8,
+            ((value >> 7) & 0x7f) as u8,
+            ((value >> 14) & 0x7f) as u8,
+            ((value >> 21) & 0x7f) as u8,
+        ]
+    }
+
+    pub(super) fn status(free_words: u32) -> Vec<u8> {
+        let total_words = free_words + 16;
+        let mut reply = b"\xf0\x47\x00\x01\x48".to_vec();
+        reply.extend([0, 0, 10, 0, 9, 0]);
+        reply.extend(septets(total_words));
+        reply.extend(septets(free_words));
+        reply.push(0);
+        reply.push(0xf7);
+        reply
+    }
+
+    pub(super) fn extend_metadata(reply: &mut Vec<u8>, message: &[u8]) {
+        let mut line = String::from("OK ");
+        for byte in message {
+            write!(&mut line, "{byte:02x}").unwrap();
+        }
+        line.push('\n');
+        reply.extend(line.bytes());
+    }
+
+    pub(super) fn extend_list(reply: &mut Vec<u8>, names: &[&str]) {
+        extend_metadata(reply, &super::sample_messages::list(names));
+    }
+
+    pub(super) fn extend_header_reply(reply: &mut Vec<u8>, header: &[u8]) {
+        extend_metadata(reply, header);
+    }
+
+    pub(super) fn extend_no_header(reply: &mut Vec<u8>) {
+        extend_metadata(reply, super::NO_SAMPLE);
+    }
+
+    pub(super) fn extend_snapshot(
+        reply: &mut Vec<u8>,
+        names: &[&str],
+        headers: &[Vec<u8>],
+        status: &[u8],
+    ) {
+        assert_eq!(names.len(), headers.len());
+        extend_list(reply, names);
+        for header in headers {
+            extend_header_reply(reply, header);
+        }
+        extend_no_header(reply);
+        extend_metadata(reply, status);
+        extend_list(reply, names);
+    }
+
+    pub(super) fn extend_snapshot_inquiry(
+        reply: &mut Vec<u8>,
+        names: &[&str],
+        headers: &[Vec<u8>],
+        status: &[u8],
+        inquiry: &[u8],
+    ) {
+        assert_eq!(names.len(), headers.len());
+        extend_list(reply, names);
+        for header in headers {
+            extend_header_reply(reply, header);
+        }
+        extend_metadata(reply, inquiry);
+        extend_no_header(reply);
+        extend_metadata(reply, status);
+        extend_list(reply, names);
+    }
+
+    pub(super) fn extend_ready_and_block(reply: &mut Vec<u8>, pcm: &[u8]) {
+        reply.extend(b"OK SCP1WRITE-1\n");
+        reply.extend(scp_reply(
+            1u32.to_le_bytes(),
+            0,
+            0,
+            0,
+            0,
+            pcm.len() as u16,
+        ));
+    }
+
+    pub(super) fn extend_readback(reply: &mut Vec<u8>, pcm: &[u8], micros: u32) {
+        reply.extend(b"OK\n");
+        reply.extend(pcm);
+        reply.extend(format!("DONE PCM_US {micros}\n").bytes());
+    }
+
+    pub(super) fn extend_pcm_time(reply: &mut Vec<u8>, micros: u32) {
+        reply.extend(format!("PCM_US {micros}\n").bytes());
+    }
+
+    pub(super) fn split_write_command(slot: u8, frames: u32, rate: u16, name: &str) -> String {
+        let encoded = bluescsi_akai_client::sysex::encode_name(name).unwrap();
+        let frame_bytes = frames.to_le_bytes();
+        let rate_bytes = rate.to_le_bytes();
+        let mut line = format!("SCP1WRITE {slot:02x}");
+        for byte in frame_bytes[..3]
+            .iter()
+            .chain(rate_bytes.iter())
+            .chain(encoded.iter())
+        {
+            write!(&mut line, "{byte:02x}").unwrap();
+        }
+        line.push('\n');
+        line
+    }
+
+    pub(super) fn decoded_header(reply: &[u8], slot: u8) -> Vec<u8> {
+        bluescsi_akai_client::sysex::sample_header(reply, slot).unwrap()
+    }
+
+    pub(super) fn stereo_until_right_pcm_time() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let h_a = super::sample_messages::header(0, "A", 3, 0xffff);
+        let h_left = super::sample_messages::header(1, "DUP-L", 3, 0xffff);
+        let h_right = super::sample_messages::header(1, "DUP-R", 3, 0xffff);
+        let st = status(100);
+        let left_pcm = [1u8, 2];
+        let right_pcm = [3u8, 4];
+        let mut reply = Vec::new();
+        reply.extend(INTRO);
+        reply.extend(CAPS);
+        extend_snapshot(&mut reply, &["A"], &[h_a.clone()], &st);
+        extend_no_header(&mut reply);
+        extend_snapshot(&mut reply, &["A"], &[h_a.clone()], &st);
+        extend_ready_and_block(&mut reply, &left_pcm);
+        extend_list(&mut reply, &["A", "DUP-L"]);
+        extend_header_reply(&mut reply, &h_left);
+        extend_readback(&mut reply, &left_pcm, 1);
+        extend_pcm_time(&mut reply, 2);
+        reply.extend(CAPS);
+        let after_left = [h_a, h_left.clone()];
+        extend_snapshot(&mut reply, &["A", "DUP-L"], &after_left, &st);
+        extend_snapshot(&mut reply, &["A", "DUP-L"], &after_left, &st);
+        extend_ready_and_block(&mut reply, &right_pcm);
+        extend_list(&mut reply, &["A", "DUP-R", "DUP-L"]);
+        extend_header_reply(&mut reply, &h_right);
+        extend_readback(&mut reply, &right_pcm, 3);
+        extend_pcm_time(&mut reply, 4);
+        (reply, h_left, h_right)
+    }
+}
+
+#[test]
+fn split_sample_mono_rejects_native_stereo_pair_before_write() {
+    use crate::split_sample_support::*;
+    use bluescsi_akai_client::SplitSamplePcm;
+
+    let h0 = sample_messages::header(0, "PAIR-L", 0x83, 100);
+    let h1 = sample_messages::header(1, "PAIR-R", 0x83, 100);
+    let h2 = sample_messages::header(2, "MONO", 3, 0xffff);
+    let st = status(100);
+    let pcm = [1u8, 2];
+    let mut reply = Vec::new();
+    reply.extend(INTRO);
+    reply.extend(CAPS);
+    let headers = [h0, h1, h2];
+    extend_snapshot(
+        &mut reply,
+        &["PAIR-L", "PAIR-R", "MONO"],
+        &headers,
+        &st,
+    );
+
+    let mut port = Port::new(reply);
+    let mut client = AkaiTextClient::connect(&mut port).unwrap();
+    let err = client
+        .append_split_sample(
+            "NEW",
+            22050,
+            SplitSamplePcm::Mono(&pcm),
+            |_| panic!("write started"),
+        )
+        .unwrap_err();
+    assert!(!err.ram_may_have_changed);
+    assert!(!err.cancelled);
+    let message = err.to_string();
+    assert!(message.contains("native stereo"), "{message}");
+    assert!(message.contains("PAIR-L") && message.contains("slot 0"), "{message}");
+    let sent = String::from_utf8_lossy(&port.sent);
+    assert!(!sent.contains("SCP1WRITE "), "{sent}");
+    assert!(sent.ends_with("LIST\nSDAT 0000\n"), "{sent}");
+}
+
+#[test]
+fn split_sample_mono_rejects_stale_plan_after_deletion_and_refetches_tail_slot() {
+    use crate::split_sample_support::*;
+    use bluescsi_akai_client::{SplitSamplePcm, SplitSampleResult};
+
+    let h_a = sample_messages::header(0, "A", 3, 0xffff);
+    let h_b = sample_messages::header(1, "B", 3, 0xffff);
+    let h_c = sample_messages::header(1, "C", 3, 0xffff);
+    let st = status(100);
+    let both = [h_a.clone(), h_b];
+    let only_a = [h_a];
+
+    let mut stale_reply = Vec::new();
+    stale_reply.extend(INTRO);
+    stale_reply.extend(CAPS);
+    extend_snapshot(&mut stale_reply, &["A", "B"], &both, &st);
+    extend_snapshot(&mut stale_reply, &["A"], &only_a, &st);
+    let mut stale_port = Port::new(stale_reply);
+    let mut stale_client = AkaiTextClient::connect(&mut stale_port).unwrap();
+    let err = stale_client
+        .append_split_sample(
+            "C",
+            22050,
+            SplitSamplePcm::Mono(&[3, 4]),
+            |_| Continue(()),
+        )
+        .unwrap_err();
+    assert!(!err.ram_may_have_changed);
+    assert!(!err.cancelled);
+    assert!(err.error.to_string().contains("changed"), "{err}");
+    drop(stale_client);
+    assert!(!String::from_utf8_lossy(&stale_port.sent).contains("SCP1WRITE "));
+
+    let pcm = [3u8, 4];
+    let mut reply = Vec::new();
+    reply.extend(INTRO);
+    reply.extend(CAPS);
+    extend_snapshot(&mut reply, &["A"], &only_a, &st);
+    extend_snapshot(&mut reply, &["A"], &only_a, &st);
+    extend_ready_and_block(&mut reply, &pcm);
+    extend_list(&mut reply, &["A", "C"]);
+    extend_header_reply(&mut reply, &h_c);
+    extend_readback(&mut reply, &pcm, 1);
+    extend_pcm_time(&mut reply, 2);
+    let mut port = Port::new(reply);
+    let mut client = AkaiTextClient::connect(&mut port).unwrap();
+    let result = client
+        .append_split_sample("C", 22050, SplitSamplePcm::Mono(&pcm), |_| Continue(()))
+        .unwrap();
+    let SplitSampleResult::Mono(done) = result else {
+        panic!("expected mono result");
+    };
+    assert_eq!(done.sample.slot, 1);
+    assert_eq!(done.sample.header, decoded_header(&h_c, 1));
+    let sent = String::from_utf8_lossy(&port.sent);
+    assert_eq!(sent.matches("SCP1WRITE ").count(), 1);
+    let expected = split_write_command(1, 1, 22050, "C");
+    assert!(sent.contains(expected.as_str()), "{sent}");
+    assert_eq!(port.reply.position(), port.reply.get_ref().len() as u64);
+}
+
+#[test]
+fn split_sample_stereo_corrects_left_slot_after_right_insertion_in_the_middle() {
+    use crate::split_sample_support::*;
+    use bluescsi_akai_client::{SplitSamplePcm, SplitSampleResult};
+
+    let (mut reply, h_left, h_right) = stereo_until_right_pcm_time();
+    let h_left_final = sample_messages::header(2, "DUP-L", 3, 0xffff);
+    extend_list(&mut reply, &["A", "DUP-R", "DUP-L"]);
+    extend_header_reply(&mut reply, &h_left_final);
+
+    let left_pcm = [1u8, 2];
+    let right_pcm = [3u8, 4];
+    let mut port = Port::new(reply);
+    let mut client = AkaiTextClient::connect(&mut port).unwrap();
+    let result = client
+        .append_split_sample(
+            "DUP",
+            22050,
+            SplitSamplePcm::Stereo {
+                left: &left_pcm,
+                right: &right_pcm,
+            },
+            |_| Continue(()),
+        )
+        .unwrap();
+    let SplitSampleResult::Stereo { left, right } = result else {
+        panic!("expected stereo result");
+    };
+    assert_eq!(left.sample.slot, 2);
+    assert_eq!(left.sample.header, decoded_header(&h_left, 1));
+    assert_eq!(right.sample.slot, 1);
+    assert_eq!(right.sample.header, decoded_header(&h_right, 1));
+    assert_eq!(left.readback_pcm.as_micros(), 1);
+    assert_eq!(left.upload_pcm.as_micros(), 2);
+    assert_eq!(right.readback_pcm.as_micros(), 3);
+    assert_eq!(right.upload_pcm.as_micros(), 4);
+    let sent = String::from_utf8_lossy(&port.sent);
+    assert_eq!(sent.matches("SCP1WRITE ").count(), 2);
+    let left_command = split_write_command(1, 1, 22050, "DUP-L");
+    let right_command = split_write_command(2, 1, 22050, "DUP-R");
+    assert!(sent.contains(left_command.as_str()), "{sent}");
+    assert!(sent.contains(right_command.as_str()), "{sent}");
+    assert_eq!(port.reply.position(), port.reply.get_ref().len() as u64);
+}
+
+#[test]
+fn split_sample_stereo_does_not_write_left_when_next_slot_is_occupied() {
+    use crate::split_sample_support::*;
+    use bluescsi_akai_client::SplitSamplePcm;
+
+    let h_a = sample_messages::header(0, "A", 3, 0xffff);
+    let occupied = sample_messages::header(2, "BLOCK", 3, 0xffff);
+    let st = status(100);
+    let mut reply = Vec::new();
+    reply.extend(INTRO);
+    reply.extend(CAPS);
+    extend_snapshot(&mut reply, &["A"], &[h_a], &st);
+    extend_header_reply(&mut reply, &occupied);
+    let mut port = Port::new(reply);
+    let mut client = AkaiTextClient::connect(&mut port).unwrap();
+    let left_pcm = [1u8, 2];
+    let right_pcm = [3u8, 4];
+    let err = client
+        .append_split_sample(
+            "DUP",
+            22050,
+            SplitSamplePcm::Stereo {
+                left: &left_pcm,
+                right: &right_pcm,
+            },
+            |_| Continue(()),
+        )
+        .unwrap_err();
+    assert!(!err.ram_may_have_changed);
+    assert!(!err.cancelled);
+    let sent = String::from_utf8_lossy(&port.sent);
+    assert!(sent.contains("SDAT 0002\n"), "{sent}");
+    assert!(!sent.contains("SCP1WRITE "), "{sent}");
+}
+
+#[test]
+fn split_sample_stereo_does_not_write_left_when_right_name_is_taken() {
+    use crate::split_sample_support::*;
+    use bluescsi_akai_client::SplitSamplePcm;
+
+    let h_r = sample_messages::header(0, "DUP-R", 3, 0xffff);
+    let st = status(100);
+    let mut reply = Vec::new();
+    reply.extend(INTRO);
+    reply.extend(CAPS);
+    extend_snapshot(&mut reply, &["DUP-R"], &[h_r], &st);
+    extend_no_header(&mut reply);
+    let mut port = Port::new(reply);
+    let mut client = AkaiTextClient::connect(&mut port).unwrap();
+    let left_pcm = [1u8, 2];
+    let right_pcm = [3u8, 4];
+    let err = client
+        .append_split_sample(
+            "DUP",
+            22050,
+            SplitSamplePcm::Stereo {
+                left: &left_pcm,
+                right: &right_pcm,
+            },
+            |_| Continue(()),
+        )
+        .unwrap_err();
+    assert!(!err.ram_may_have_changed);
+    assert!(!err.cancelled);
+    assert!(!String::from_utf8_lossy(&port.sent).contains("SCP1WRITE "));
+}
+
+#[test]
+fn split_sample_stereo_does_not_write_left_when_right_pcm_is_insufficient() {
+    use crate::split_sample_support::*;
+    use bluescsi_akai_client::SplitSamplePcm;
+
+    let st = status(100);
+    let two_frame_left = [1u8, 2, 3, 4];
+    for (left_pcm, right_pcm) in [
+        (&[1u8, 2][..], &[][..]),
+        (&[1u8, 2][..], &[3][..]),
+        (&[1u8, 2][..], &[3, 4, 5, 6][..]),
+        (&two_frame_left[..], &[5u8, 6][..]),
+    ] {
+        let mut reply = Vec::new();
+        reply.extend(INTRO);
+        reply.extend(CAPS);
+        extend_snapshot(&mut reply, &[], &[], &st);
+        extend_no_header(&mut reply);
+        let mut port = Port::new(reply);
+        let mut client = AkaiTextClient::connect(&mut port).unwrap();
+        let err = client
+            .append_split_sample(
+                "DUP",
+                22050,
+                SplitSamplePcm::Stereo {
+                    left: left_pcm,
+                    right: right_pcm,
+                },
+                |_| Continue(()),
+            )
+            .unwrap_err();
+        assert!(!err.ram_may_have_changed);
+        assert!(!err.cancelled);
+        assert!(!String::from_utf8_lossy(&port.sent).contains("SCP1WRITE "));
+    }
+}
+
+#[test]
+fn split_sample_stereo_does_not_write_left_when_both_channels_exceed_capacity() {
+    use crate::split_sample_support::*;
+    use bluescsi_akai_client::SplitSamplePcm;
+
+    // 1 + 1 frames plus 8 reserved frames per channel need 18 free words.
+    let st = status(17);
+    let left_pcm = [1u8, 2];
+    let right_pcm = [3u8, 4];
+    let mut reply = Vec::new();
+    reply.extend(INTRO);
+    reply.extend(CAPS);
+    extend_snapshot(&mut reply, &[], &[], &st);
+    extend_no_header(&mut reply);
+    let mut port = Port::new(reply);
+    let mut client = AkaiTextClient::connect(&mut port).unwrap();
+    let err = client
+        .append_split_sample(
+            "DUP",
+            22050,
+            SplitSamplePcm::Stereo {
+                left: &left_pcm,
+                right: &right_pcm,
+            },
+            |_| Continue(()),
+        )
+        .unwrap_err();
+    assert!(!err.ram_may_have_changed);
+    assert!(!err.cancelled);
+    assert!(
+        err.error
+            .to_string()
+            .contains("insufficient sampler RAM for stereo append"),
+        "{err}"
+    );
+    let sent = String::from_utf8_lossy(&port.sent);
+    assert!(!sent.contains("SCP1WRITE "), "{sent}");
+    assert_eq!(port.reply.position(), port.reply.get_ref().len() as u64);
+}
+
+#[test]
+fn split_sample_stereo_stops_with_ram_changed_after_list_change_following_left() {
+    use crate::split_sample_support::*;
+    use bluescsi_akai_client::SplitSamplePcm;
+
+    let h_a = sample_messages::header(0, "A", 3, 0xffff);
+    let h_l_at1 = sample_messages::header(1, "DUP-L", 3, 0xffff);
+    let h_l_at0 = sample_messages::header(0, "DUP-L", 3, 0xffff);
+    let st = status(100);
+    let left_pcm = [1u8, 2];
+    let right_pcm = [3u8, 4];
+    let mut reply = Vec::new();
+    reply.extend(INTRO);
+    reply.extend(CAPS);
+    extend_snapshot(&mut reply, &["A"], &[h_a.clone()], &st);
+    extend_no_header(&mut reply);
+    extend_snapshot(&mut reply, &["A"], &[h_a], &st);
+    extend_ready_and_block(&mut reply, &left_pcm);
+    extend_list(&mut reply, &["A", "DUP-L"]);
+    extend_header_reply(&mut reply, &h_l_at1);
+    extend_readback(&mut reply, &left_pcm, 1);
+    extend_pcm_time(&mut reply, 2);
+    reply.extend(CAPS);
+    extend_snapshot(&mut reply, &["DUP-L"], &[h_l_at0], &st);
+
+    let mut port = Port::new(reply);
+    let mut client = AkaiTextClient::connect(&mut port).unwrap();
+    let err = client
+        .append_split_sample(
+            "DUP",
+            22050,
+            SplitSamplePcm::Stereo {
+                left: &left_pcm,
+                right: &right_pcm,
+            },
+            |_| Continue(()),
+        )
+        .unwrap_err();
+    assert!(err.ram_may_have_changed);
+    assert!(!err.cancelled);
+    let message = err.to_string().to_ascii_lowercase();
+    assert!(
+        message.contains("list") || message.contains("changed"),
+        "{message}"
+    );
+    let sent = String::from_utf8_lossy(&port.sent);
+    assert_eq!(sent.matches("SCP1WRITE ").count(), 1);
+    let left_command = split_write_command(1, 1, 22050, "DUP-L");
+    assert!(sent.contains(left_command.as_str()), "{sent}");
+    let right_command = split_write_command(2, 1, 22050, "DUP-R");
+    assert!(!sent.contains(right_command.as_str()), "{sent}");
+}
+
+#[test]
+fn split_sample_stereo_rejects_final_list_or_left_header_change_with_ram_changed() {
+    use crate::split_sample_support::*;
+    use bluescsi_akai_client::SplitSamplePcm;
+
+    for scenario in ["final list", "left header"] {
+        let (mut reply, _, _) = stereo_until_right_pcm_time();
+        let h_left_final = sample_messages::header(2, "DUP-L", 3, 0xffff);
+        if scenario == "final list" {
+            extend_list(&mut reply, &["A", "DUP-R", "DUP-L", "EXTRA"]);
+            extend_header_reply(&mut reply, &h_left_final);
+        } else {
+            extend_list(&mut reply, &["A", "DUP-R", "DUP-L"]);
+            let changed = sample_messages::header(2, "DUP-L", 3, 0x1234);
+            extend_header_reply(&mut reply, &changed);
+        }
+        let left_pcm = [1u8, 2];
+        let right_pcm = [3u8, 4];
+        let mut port = Port::new(reply);
+        let mut client = AkaiTextClient::connect(&mut port).unwrap();
+        let err = client
+            .append_split_sample(
+                "DUP",
+                22050,
+                SplitSamplePcm::Stereo {
+                    left: &left_pcm,
+                    right: &right_pcm,
+                },
+                |_| Continue(()),
+            )
+            .unwrap_err();
+        assert!(err.ram_may_have_changed, "{scenario}");
+        assert!(!err.cancelled, "{scenario}");
+        let message = err.to_string().to_ascii_lowercase();
+        assert!(
+            message.contains("list")
+                || message.contains("changed")
+                || message.contains("header")
+                || message.contains("left"),
+            "{scenario}: {message}"
+        );
+        let sent = String::from_utf8_lossy(&port.sent);
+        assert_eq!(sent.matches("SCP1WRITE ").count(), 2, "{scenario}");
+        if scenario == "left header" {
+            assert!(
+                sent.ends_with("LIST\nSDAT 0002\n"),
+                "{scenario}: {sent}"
+            );
+        }
+    }
+}
+
+#[test]
+fn split_rejects_resident_stereo_and_valid_sspair_on_all_entry_paths() {
+    use crate::split_sample_support::*;
+    use bluescsi_akai_client::SplitSamplePcm;
+
+    let st = status(100);
+    let mono_pcm = [1u8, 2];
+    let left = [1u8, 2];
+    let right = [3u8, 4];
+    for (tag, partner) in [(0x83, 0xffff), (3, 0x1234)] {
+        let header = sample_messages::header(0, "PAIR", tag, partner);
+        let build_reply = || {
+            let mut reply = Vec::new();
+            reply.extend(INTRO);
+            reply.extend(CAPS);
+            extend_snapshot(&mut reply, &["PAIR"], &[header.clone()], &st);
+            reply
+        };
+        for mono in [false, true] {
+            let mut port = Port::new(build_reply());
+            let mut client = AkaiTextClient::connect(&mut port).unwrap();
+            let error = if mono {
+                client.prepare_split_mono_append().unwrap_err()
+            } else {
+                client.prepare_split_append().unwrap_err()
+            };
+            assert!(error.to_string().contains("native stereo"), "{error}");
+            assert!(error.to_string().contains("PAIR"), "{error}");
+            assert!(!String::from_utf8_lossy(&port.sent).contains("SCP1WRITE "));
+        }
+        for pcm in [
+            SplitSamplePcm::Mono(&mono_pcm),
+            SplitSamplePcm::Stereo {
+                left: &left,
+                right: &right,
+            },
+        ] {
+            let mut port = Port::new(build_reply());
+            let mut client = AkaiTextClient::connect(&mut port).unwrap();
+            let error = client
+                .append_split_sample("NEW", 22050, pcm, |_| panic!("write started"))
+                .unwrap_err();
+            assert!(!error.ram_may_have_changed);
+            assert!(!error.cancelled);
+            assert!(error.to_string().contains("native stereo"), "{error}");
+            assert!(!String::from_utf8_lossy(&port.sent).contains("SCP1WRITE "));
+        }
+    }
+}
+
+#[test]
+fn split_prepared_right_and_fast_reject_native_tag_before_write() {
+    use crate::split_sample_support::*;
+
+    let st = status(100);
+    let mono = sample_messages::header(0, "A-L", 3, 0xffff);
+    let pcm = [1u8, 2];
+    for (tag, partner) in [(0x83, 0xffff), (3, 0x1234)] {
+        let native = sample_messages::header(0, "A-L", tag, partner);
+        let build_reply = || {
+            let mut reply = Vec::new();
+            reply.extend(INTRO);
+            reply.extend(CAPS);
+            extend_snapshot(&mut reply, &["A-L"], &[mono.clone()], &st);
+            extend_list(&mut reply, &["A-L"]);
+            extend_header_reply(&mut reply, &native);
+            reply
+        };
+        for fast in [false, true] {
+            let mut port = Port::new(build_reply());
+            let mut client = AkaiTextClient::connect(&mut port).unwrap();
+            let plan = client.prepare_split_mono_append().unwrap();
+            let error = if fast {
+                client.append_split_prepared_fast(
+                    &plan,
+                    "NEW",
+                    22050,
+                    &pcm,
+                    |_| panic!("write started"),
+                )
+            } else {
+                client.append_split_prepared(&plan, "NEW", 22050, &pcm, |_| {
+                    panic!("write started")
+                })
+            }
+            .unwrap_err();
+            assert!(!error.ram_may_have_changed);
+            assert!(error.to_string().contains("native stereo"), "{error}");
+            assert!(!String::from_utf8_lossy(&port.sent).contains("SCP1WRITE "));
+
+            let mut port = Port::new(build_reply());
+            let mut client = AkaiTextClient::connect(&mut port).unwrap();
+            let plan = client.prepare_split_mono_append().unwrap();
+            let error = if fast {
+                client.append_split_right_channel_fast(
+                    &plan,
+                    "A-R",
+                    22050,
+                    &pcm,
+                    |_| panic!("write started"),
+                )
+            } else {
+                client.append_split_right_channel(&plan, "A-R", 22050, &pcm, |_| {
+                    panic!("write started")
+                })
+            }
+            .unwrap_err();
+            assert!(!error.ram_may_have_changed);
+            assert!(error.to_string().contains("native stereo"), "{error}");
+            assert!(!String::from_utf8_lossy(&port.sent).contains("SCP1WRITE "));
+        }
+    }
+}
+
+#[test]
+fn split_batch_fresh_scan_rejects_same_name_retag_before_second_write() {
+    use crate::split_sample_support::*;
+
+    let st = status(1000);
+    let mono = sample_messages::header(0, "SINE", 3, 0xffff);
+    let pcm = [1u8, 2];
+    for (tag, partner) in [(0x83, 0xffff), (3, 0x1234)] {
+        let tagged = sample_messages::header(0, "SINE", tag, partner);
+        let mut reply = Vec::new();
+        reply.extend(INTRO);
+        reply.extend(CAPS);
+        extend_snapshot(&mut reply, &[], &[], &st);
+        extend_snapshot(&mut reply, &[], &[], &st);
+        extend_ready_and_block(&mut reply, &pcm);
+        extend_list(&mut reply, &["SINE"]);
+        extend_header_reply(&mut reply, &mono);
+        extend_pcm_time(&mut reply, 1);
+        extend_list(&mut reply, &["SINE"]);
+        extend_header_reply(&mut reply, &tagged);
+
+        let mut port = Port::new(reply);
+        let mut client = AkaiTextClient::connect(&mut port).unwrap();
+        let mut plan = client.prepare_split_mono_append().unwrap();
+        client
+            .append_split_batch_fast(&mut plan, "SINE", 22050, &pcm, |_| Continue(()))
+            .unwrap();
+        let error = client
+            .append_split_batch_fast(&mut plan, "NEXT", 22050, &pcm, |_| {
+                panic!("second write started")
+            })
+            .unwrap_err();
+        assert!(!error.ram_may_have_changed);
+        assert!(error.to_string().contains("native stereo"), "{error}");
+        assert!(error.to_string().contains("SINE"), "{error}");
+        let sent = String::from_utf8_lossy(&port.sent);
+        assert_eq!(sent.matches("SCP1WRITE ").count(), 1, "{sent}");
+    }
+}
+
+#[test]
+fn xl_stereo_corrects_padded_left_slot_after_right_insertion_in_the_middle() {
+    use crate::split_sample_support::*;
+    use bluescsi_akai_client::{SplitSamplePcm, SplitSampleResult};
+
+    let h_a = sample_messages::header(0, "A", 3, 0xffff);
+    let left_name = "DUP       -L";
+    let right_name = "DUP       -R";
+    let h_left = sample_messages::header(1, left_name, 3, 0xffff);
+    let h_right = sample_messages::header(1, right_name, 3, 0x9054);
+    let h_left_final = sample_messages::header(2, left_name, 3, 0x9048);
+    let st = status(100);
+    let left_pcm = [1u8, 2];
+    let right_pcm = [3u8, 4];
+    for fast in [false, true] {
+        let mut reply = Vec::new();
+        reply.extend(INTRO);
+        reply.extend(CAPS);
+        extend_snapshot(&mut reply, &["A"], &[h_a.clone()], &st);
+        extend_no_header(&mut reply);
+        extend_snapshot(&mut reply, &["A"], &[h_a.clone()], &st);
+        extend_ready_and_block(&mut reply, &left_pcm);
+        extend_list(&mut reply, &["A", left_name]);
+        extend_header_reply(&mut reply, &h_left);
+        if !fast {
+            extend_readback(&mut reply, &left_pcm, 1);
+        }
+        extend_pcm_time(&mut reply, 2);
+        reply.extend(CAPS);
+        let after_left = [h_a.clone(), h_left.clone()];
+        extend_snapshot(&mut reply, &["A", left_name], &after_left, &st);
+        extend_snapshot(&mut reply, &["A", left_name], &after_left, &st);
+        extend_ready_and_block(&mut reply, &right_pcm);
+        extend_list(&mut reply, &["A", right_name, left_name]);
+        extend_header_reply(&mut reply, &h_right);
+        if !fast {
+            extend_readback(&mut reply, &right_pcm, 3);
+        }
+        extend_pcm_time(&mut reply, 4);
+        extend_list(&mut reply, &["A", right_name, left_name]);
+        extend_header_reply(&mut reply, &h_left_final);
+        extend_header_reply(&mut reply, &h_a);
+        extend_header_reply(&mut reply, &h_right);
+        extend_header_reply(&mut reply, &h_left_final);
+
+        let mut port = Port::new(reply);
+        let mut client = AkaiTextClient::connect(&mut port).unwrap();
+        let pcm = SplitSamplePcm::Stereo {
+            left: &left_pcm,
+            right: &right_pcm,
+        };
+        let result = if fast {
+            client.append_xl_sample_fast("DUP", 22050, pcm, |_| Continue(()))
+        } else {
+            client.append_xl_sample("DUP", 22050, pcm, |_| Continue(()))
+        }
+        .unwrap();
+        let SplitSampleResult::Stereo { left, right } = result else {
+            panic!("expected stereo result");
+        };
+        assert_eq!(left.sample.slot, 2);
+        assert_eq!(left.sample.header, decoded_header(&h_left_final, 2));
+        assert_eq!(right.sample.slot, 1);
+        assert_eq!(right.sample.header, decoded_header(&h_right, 1));
+        assert_eq!(left.readback_pcm.as_micros(), if fast { 0 } else { 1 });
+        assert_eq!(left.upload_pcm.as_micros(), 2);
+        assert_eq!(right.readback_pcm.as_micros(), if fast { 0 } else { 3 });
+        assert_eq!(right.upload_pcm.as_micros(), 4);
+        let sent = String::from_utf8_lossy(&port.sent);
+        assert_eq!(sent.matches("SCP1WRITE ").count(), 2);
+        assert_eq!(sent.matches("BPSRTCAPS\n").count(), 2);
+        assert_eq!(sent.matches("SCP1PCMTIME\n").count(), 2);
+        assert_eq!(
+            sent.matches("BPSRT ").count(),
+            if fast { 0 } else { 2 },
+            "{sent}"
+        );
+        let left_command = split_write_command(1, 1, 22050, left_name);
+        let right_command = split_write_command(2, 1, 22050, right_name);
+        assert!(sent.contains(left_command.as_str()), "{sent}");
+        assert!(sent.contains(right_command.as_str()), "{sent}");
+        assert_eq!(port.reply.position(), port.reply.get_ref().len() as u64);
+    }
+}
+
+#[test]
+fn xl_append_rejects_unrelated_resident_0x83_before_any_write() {
+    use crate::split_sample_support::*;
+    use bluescsi_akai_client::SplitSamplePcm;
+
+    let st = status(100);
+    let names = ["A", "OTHER"];
+    let headers = [
+        sample_messages::header(0, "A", 3, 0xffff),
+        sample_messages::header(1, "OTHER", 0x83, 0xffff),
+    ];
+    let pcm = [1u8, 2];
+    for pcm in [
+        SplitSamplePcm::Mono(&pcm),
+        SplitSamplePcm::Stereo {
+            left: &pcm,
+            right: &pcm,
+        },
+    ] {
+        let mut reply = Vec::new();
+        reply.extend(INTRO);
+        reply.extend(CAPS);
+        extend_snapshot_inquiry(&mut reply, &names, &headers, &st, INQUIRY_S3200XL);
+        let mut port = Port::new(reply);
+        let mut client = AkaiTextClient::connect(&mut port).unwrap();
+        let error = client
+            .append_xl_sample("NEW", 22050, pcm, |_| panic!("write started"))
+            .unwrap_err();
+        assert!(!error.ram_may_have_changed);
+        assert!(!error.cancelled);
+        let message = error.to_string();
+        assert!(message.contains("0x83"), "{message}");
+        assert!(message.contains("OTHER") && message.contains("slot 1"), "{message}");
+        assert!(message.contains("nothing written"), "{message}");
+        let sent = String::from_utf8_lossy(&port.sent);
+        assert!(sent.contains("INQUIRY\n"), "{sent}");
+        assert_eq!(sent.matches("SCP1WRITE ").count(), 0, "{sent}");
+        assert!(!sent.contains("SDEL"), "{sent}");
+    }
+}
+
+#[test]
+fn xl_stereo_right_preflight_rejects_resident_0x83_before_second_write() {
+    use crate::split_sample_support::*;
+    use bluescsi_akai_client::SplitSamplePcm;
+
+    let h_a = sample_messages::header(0, "A", 3, 0xffff);
+    let left_name = "NEW       -L";
+    let h_left = sample_messages::header(1, left_name, 3, 0xffff);
+    let h_a_tagged = sample_messages::header(0, "A", 0x83, 0xffff);
+    let st = status(100);
+    let left_pcm = [1u8, 2];
+    let right_pcm = [3u8, 4];
+    let mut reply = Vec::new();
+    reply.extend(INTRO);
+    reply.extend(CAPS);
+    extend_snapshot(&mut reply, &["A"], &[h_a.clone()], &st);
+    extend_no_header(&mut reply);
+    extend_snapshot(&mut reply, &["A"], &[h_a], &st);
+    extend_ready_and_block(&mut reply, &left_pcm);
+    extend_list(&mut reply, &["A", left_name]);
+    extend_header_reply(&mut reply, &h_left);
+    extend_readback(&mut reply, &left_pcm, 1);
+    extend_pcm_time(&mut reply, 2);
+    reply.extend(CAPS);
+    extend_snapshot_inquiry(
+        &mut reply,
+        &["A", left_name],
+        &[h_a_tagged, h_left],
+        &st,
+        INQUIRY_S3200XL,
+    );
+
+    let mut port = Port::new(reply);
+    let mut client = AkaiTextClient::connect(&mut port).unwrap();
+    let error = client
+        .append_xl_sample(
+            "NEW",
+            22050,
+            SplitSamplePcm::Stereo {
+                left: &left_pcm,
+                right: &right_pcm,
+            },
+            |_| Continue(()),
+        )
+        .unwrap_err();
+    assert!(error.ram_may_have_changed);
+    assert!(!error.cancelled);
+    let message = error.to_string();
+    assert!(message.contains("0x83"), "{message}");
+    assert!(message.contains("A") && message.contains("slot 0"), "{message}");
+    assert!(message.contains("nothing written"), "{message}");
+    let sent = String::from_utf8_lossy(&port.sent);
+    assert!(sent.contains("INQUIRY\n"), "{sent}");
+    assert_eq!(sent.matches("SCP1WRITE ").count(), 1, "{sent}");
+}
+
+#[test]
+fn xl_cd3000xl_mixed_0x83_append_allows_guarded_write() {
+    use crate::split_sample_support::*;
+    use bluescsi_akai_client::{SplitSamplePcm, SplitSampleResult};
+
+    let names = ["A", "OTHER"];
+    let h_a = sample_messages::header(0, "A", 3, 0xffff);
+    let h_other = sample_messages::header(1, "OTHER", 0x83, 0xffff);
+    let h_new = sample_messages::header(2, "NEW", 3, 0xffff);
+    let st = status(100);
+    let pcm = [1u8, 2];
+    for inquiry in [INQUIRY_CD3000XL_LEGACY, INQUIRY_CD3000XL_STANDARD] {
+        for fast in [false, true] {
+            let headers = [h_a.clone(), h_other.clone()];
+            let mut reply = Vec::new();
+            reply.extend(INTRO);
+            reply.extend(CAPS);
+            extend_snapshot_inquiry(&mut reply, &names, &headers, &st, inquiry);
+            extend_snapshot_inquiry(&mut reply, &names, &headers, &st, inquiry);
+            extend_ready_and_block(&mut reply, &pcm);
+            extend_list(&mut reply, &["A", "OTHER", "NEW"]);
+            extend_header_reply(&mut reply, &h_new);
+            if !fast {
+                extend_readback(&mut reply, &pcm, 1);
+            }
+            extend_list(&mut reply, &["A", "OTHER", "NEW"]);
+            extend_header_reply(&mut reply, &h_other);
+            extend_pcm_time(&mut reply, 2);
+
+            let mut port = Port::new(reply);
+            let mut client = AkaiTextClient::connect(&mut port).unwrap();
+            let pcm = SplitSamplePcm::Mono(&pcm);
+            let result = if fast {
+                client.append_xl_sample_fast("NEW", 22050, pcm, |_| Continue(()))
+            } else {
+                client.append_xl_sample("NEW", 22050, pcm, |_| Continue(()))
+            }
+            .unwrap();
+            let SplitSampleResult::Mono(done) = result else {
+                panic!("expected mono result");
+            };
+            assert_eq!(done.sample.slot, 2);
+            assert_eq!(done.sample.header, decoded_header(&h_new, 2));
+            assert_eq!(done.readback_pcm.as_micros(), if fast { 0 } else { 1 });
+            assert_eq!(done.upload_pcm.as_micros(), 2);
+            let sent = String::from_utf8_lossy(&port.sent);
+            assert_eq!(sent.matches("INQUIRY\n").count(), 2, "{sent}");
+            assert_eq!(sent.matches("SCP1WRITE ").count(), 1, "{sent}");
+            assert_eq!(sent.matches("BPSRTCAPS\n").count(), 1, "{sent}");
+            assert_eq!(sent.matches("SCP1PCMTIME\n").count(), 1, "{sent}");
+            assert_eq!(
+                sent.matches("BPSRT ").count(),
+                if fast { 0 } else { 1 },
+                "{sent}"
+            );
+            assert_eq!(port.reply.position(), port.reply.get_ref().len() as u64);
+        }
+    }
+}
+
+#[test]
+fn xl_mono_append_reverifies_existing_padded_stereo_pair_after_write() {
+    use crate::split_sample_support::*;
+    use bluescsi_akai_client::{SplitSamplePcm, SplitSampleResult};
+
+    let left_name = "PAIR      -L";
+    let right_name = "PAIR      -R";
+    let h_left = sample_messages::header(0, left_name, 3, 0x9054);
+    let h_right = sample_messages::header(1, right_name, 3, 0x9048);
+    let h_c = sample_messages::header(2, "C", 3, 0xffff);
+    let st = status(100);
+    let pcm = [3u8, 4];
+    let existing_names = [left_name, right_name];
+    let existing_headers = [h_left.clone(), h_right.clone()];
+    for fast in [false, true] {
+        let mut reply = Vec::new();
+        reply.extend(INTRO);
+        reply.extend(CAPS);
+        extend_snapshot(&mut reply, &existing_names, &existing_headers, &st);
+        extend_snapshot(&mut reply, &existing_names, &existing_headers, &st);
+        extend_ready_and_block(&mut reply, &pcm);
+        extend_list(&mut reply, &[left_name, right_name, "C"]);
+        extend_header_reply(&mut reply, &h_c);
+        if !fast {
+            extend_readback(&mut reply, &pcm, 1);
+        }
+        extend_list(&mut reply, &[left_name, right_name, "C"]);
+        extend_header_reply(&mut reply, &h_left);
+        extend_header_reply(&mut reply, &h_right);
+        extend_pcm_time(&mut reply, 2);
+
+        let mut port = Port::new(reply);
+        let mut client = AkaiTextClient::connect(&mut port).unwrap();
+        let pcm = SplitSamplePcm::Mono(&pcm);
+        let result = if fast {
+            client.append_xl_sample_fast("C", 22050, pcm, |_| Continue(()))
+        } else {
+            client.append_xl_sample("C", 22050, pcm, |_| Continue(()))
+        }
+        .unwrap();
+        let SplitSampleResult::Mono(done) = result else {
+            panic!("expected mono result");
+        };
+        assert_eq!(done.sample.slot, 2);
+        assert_eq!(done.sample.header, decoded_header(&h_c, 2));
+        assert_eq!(done.readback_pcm.as_micros(), if fast { 0 } else { 1 });
+        assert_eq!(done.upload_pcm.as_micros(), 2);
+        let sent = String::from_utf8_lossy(&port.sent);
+        assert_eq!(sent.matches("SCP1WRITE ").count(), 1);
+        assert_eq!(sent.matches("BPSRTCAPS\n").count(), 1);
+        assert_eq!(sent.matches("SCP1PCMTIME\n").count(), 1);
+        assert_eq!(
+            sent.matches("BPSRT ").count(),
+            if fast { 0 } else { 1 },
+            "{sent}"
+        );
+        let expected = split_write_command(2, 1, 22050, "C");
+        assert!(sent.contains(expected.as_str()), "{sent}");
+        assert!(
+            sent.ends_with("LIST\nSDAT 0000\nSDAT 0001\nSCP1PCMTIME\n"),
+            "{sent}"
+        );
+        assert_eq!(port.reply.position(), port.reply.get_ref().len() as u64);
+    }
 }

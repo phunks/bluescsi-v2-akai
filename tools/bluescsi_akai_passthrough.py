@@ -16,7 +16,7 @@ import time
 import wave
 
 from bluescsi_akai_bulk import STREAM_WIDE_CAP, parse_pcm_us, read_binary_stream
-from bluescsi_akai_info import parse_sample, parse_status
+from bluescsi_akai_info import parse_sample, parse_sample_header, parse_status, sample_header_bytes
 from bluescsi_akai_list import encode_name, list_samples, parse_list, read_line, serial_port, write_line
 from bluescsi_akai_program import exchange
 from bluescsi_akai_stereo_upload import read_wav
@@ -412,6 +412,7 @@ async def split_upload(args, fd, fixture):
         readback = "16–512 KiB" if scp1_readback else "16/32/64 KiB"
         raise ValueError("Split upload requires --hybrid, target 6, --pipeline 1, --block-bytes 65536, "
                          f"--stream-data-out, --pio-data-out and {readback} readback requests")
+    encoded_name = encode_name(args.name)
     write_line(fd, b"SCP1WRITECAPS\n", 2)
     if read_line(fd, 2) != b"SCP1WRITE-1":
         raise ValueError("Firmware does not advertise split PCM upload")
@@ -423,21 +424,41 @@ async def split_upload(args, fd, fixture):
         raise ValueError("Split upload requires compatible AKAI CDC wide PCM readback firmware")
     names = list_samples(fd)
     index = len(names)
-    if args.name in names or index > 255:
-        raise ValueError("Use a unique sample name and an available slot in 0–255")
+    if any(not name or "?" in name for name in names):
+        raise ValueError("Invalid sample name in LIST; nothing written")
+    encoded_names = [encode_name(name) for name in names]
+    if len(set(encoded_names)) != len(encoded_names):
+        raise ValueError("Duplicate sample name in LIST; nothing written")
+    if encoded_name in encoded_names or index >= 255:
+        raise ValueError("Use a unique sample name and an available slot in 0–254")
+    left_suffix = encode_name("A" * 10 + "-L")[-2:]
+    right_suffix = encode_name("A" * 10 + "-R")[-2:]
+    if encoded_name.endswith(left_suffix) or encoded_name.endswith(right_suffix):
+        opposite = encoded_name[:-2] + (
+            right_suffix if encoded_name.endswith(left_suffix) else left_suffix)
+        if opposite in encoded_names:
+            raise ValueError("Requested name has an existing opposite -L/-R sample; nothing written")
 
     def raw_header(slot):
         return exchange(fd, f"SDAT {slot:04x}".encode())
 
-    if names and parse_sample(raw_header(index - 1), index - 1)["name"] != names[-1]:
-        raise ValueError("Last slot does not match sampler list")
+    for slot, name in enumerate(names):
+        data = sample_header_bytes(raw_header(slot), slot)
+        header = parse_sample_header(data, slot)
+        if header["name"] != name:
+            raise ValueError(f"SDAT does not match LIST for slot {slot}; nothing written")
+        if data[0] == 0x83:
+            raise ValueError(f"Resident 0x83-tagged sample (slot {slot}) prevents safe append; nothing written")
+        if (len(data) == 192 and data[15] == 0x80
+                and header["stereo_partner_address_raw"] not in (0, 0xffff)):
+            raise ValueError(f"Resident stereo-paired sample (slot {slot}) prevents safe append; nothing written")
     if raw_header(index) != NO_SAMPLE_HEADER:
         raise ValueError("Append candidate did not return the expected no-header reply")
     status = parse_status(exchange(fd, b"STAT"))
     if (status["free_ram_bytes"] is None or status["free_ram_bytes"] < len(pcm)
             or not status["free_header_blocks"] or list_samples(fd) != names):
         raise ValueError("Sampler capacity unknown, insufficient, or sample list changed")
-    meta = bytes((index,)) + frames.to_bytes(3, "little") + rate.to_bytes(2, "little") + encode_name(args.name)
+    meta = bytes((index,)) + frames.to_bytes(3, "little") + rate.to_bytes(2, "little") + encoded_name
     prepare_at = time.perf_counter()
     bridge = ScsiBridge(fd)
     args.write_attempted = True

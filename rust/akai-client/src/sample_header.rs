@@ -212,7 +212,17 @@ impl<'a> SampleHeader<'a> {
         Ok(required)
     }
 
-    /// Check the `0x83` stereo type tag without checking the partner pointer.
+    /// Whether the leading header tag byte has bit 7 set (for example `0x83`).
+    /// This bit is not a stereo-pair flag; it does not imply that the sample is
+    /// paired or that its `SSPAIR` field is set.
+    pub fn tag_bit7(self) -> bool {
+        self.0.first().is_some_and(|tag| tag & 0x80 != 0)
+    }
+
+    /// Legacy check for the exact `0x83` leading byte, retained for compatibility.
+    /// Despite the name, this tag is not a stereo-pair flag and does not prove
+    /// that the sample is paired; pairing is tracked separately through fixed
+    /// `-L`/`-R` names and valid reciprocal `SSPAIR` links. Prefer [`Self::tag_bit7`].
     pub fn is_stereo_tagged(self) -> bool {
         self.0.first() == Some(&0x83)
     }
@@ -230,7 +240,7 @@ impl<'a> SampleHeader<'a> {
         self.0.first() == Some(&3) && (self.0.len() < 140 || self.sspair().is_none())
     }
 
-    /// Check for the 192-byte XL layout with a recognized mono or stereo tag.
+    /// Check for the 192-byte XL layout with a recognized `0x03`/`0x83` leading tag.
     pub fn is_xl(self) -> bool {
         self.0.len() == 192 && matches!(self.0[0], 3 | 0x83) && self.0[15] == 0x80
     }

@@ -752,6 +752,125 @@ mod tests {
     }
 
     #[test]
+    fn guarded_loop_and_trim_reject_lone_0x83_tag_without_writes() {
+        for partner in [[0, 0], [0xff, 0xff]] {
+            for operation in [
+                SampleEdit::Loop { start: 2, end: 64 },
+                SampleEdit::Trim {
+                    start: 0,
+                    end: 64,
+                    allow_clear: false,
+                },
+            ] {
+                let mut sampler = MockEditor::new();
+                sampler.headers[0][136..138].copy_from_slice(&partner);
+                let left = EditSample {
+                    index: 0,
+                    name: "LEFT".into(),
+                    header: sampler.headers[0].clone(),
+                    bulk: false,
+                };
+                let error = editing::edit(left, operation, &mut sampler).unwrap_err();
+                assert!(error.contains("0x83"), "{error}");
+                assert!(error.contains("SSPAIR"), "{error}");
+                assert!(error.contains("nothing written"), "{error}");
+                assert!(sampler.writes.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_loop_and_trim_reject_unresolved_sspair_fffe() {
+        for tag in [0x83, 3] {
+            for operation in [
+                SampleEdit::Loop { start: 2, end: 64 },
+                SampleEdit::Trim {
+                    start: 0,
+                    end: 64,
+                    allow_clear: false,
+                },
+            ] {
+                let mut sampler = MockEditor::new();
+                sampler.headers[0][0] = tag;
+                sampler.headers[0][136..138].copy_from_slice(&[0xfe, 0xff]);
+                let left = EditSample {
+                    index: 0,
+                    name: "LEFT".into(),
+                    header: sampler.headers[0].clone(),
+                    bulk: false,
+                };
+                let error = editing::edit(left, operation, &mut sampler).unwrap_err();
+                assert!(error.contains("0xfffe"), "{error}");
+                assert!(error.contains("SSPAIR"), "{error}");
+                assert!(error.contains("nothing written"), "{error}");
+                assert!(sampler.writes.is_empty());
+            }
+        }
+        let mut sampler = MockEditor::new();
+        sampler.headers[1][136..138].copy_from_slice(&[0xfe, 0xff]);
+        let left = EditSample {
+            index: 0,
+            name: "LEFT".into(),
+            header: sampler.headers[0].clone(),
+            bulk: false,
+        };
+        let error = editing::edit(
+            left,
+            SampleEdit::Loop { start: 2, end: 64 },
+            &mut sampler,
+        )
+        .unwrap_err();
+        assert!(error.contains("0xfffe"), "{error}");
+        assert!(sampler.writes.is_empty());
+    }
+
+    #[test]
+    fn guarded_sspair_with_0x03_tag_still_requires_zone_cross_check() {
+        let mut sampler = MockEditor::new();
+        sampler.headers[0][0] = 3;
+        sampler.headers[1][0] = 3;
+        let left = EditSample {
+            index: 0,
+            name: "LEFT".into(),
+            header: sampler.headers[0].clone(),
+            bulk: false,
+        };
+        let (left, partner) =
+            editing::edit(left, SampleEdit::Loop { start: 2, end: 64 }, &mut sampler).unwrap();
+        assert_eq!(left.header[0], 3);
+        assert_eq!(partner.as_ref().map(|entry| entry.index), Some(1));
+        assert_eq!(partner.as_ref().map(|entry| entry.header[0]), Some(3));
+        let writes: Vec<_> = sampler
+            .writes
+            .iter()
+            .map(|(slot, edit)| (*slot, edit.command()))
+            .collect();
+        assert_eq!(writes, [(0, "SSET"), (1, "SSET")]);
+
+        let mut sampler = MockEditor::new();
+        sampler.headers[0][0] = 3;
+        sampler.headers[1][0] = 3;
+        sampler.keygroup[56..58].copy_from_slice(&[99, 0]);
+        let left = EditSample {
+            index: 0,
+            name: "LEFT".into(),
+            header: sampler.headers[0].clone(),
+            bulk: false,
+        };
+        let error = editing::edit(
+            left,
+            SampleEdit::Loop { start: 2, end: 64 },
+            &mut sampler,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("Cannot verify the reciprocal stereo pair"),
+            "{error}"
+        );
+        assert!(sampler.writes.is_empty());
+    }
+
+    #[test]
     fn guarded_edit_requires_capability_before_metadata_or_writes() {
         let mut sampler = MockEditor::new();
         sampler.supports_loop = false;

@@ -14,9 +14,22 @@ impl EditSample {
     fn is_stereo_tagged(&self) -> bool {
         SampleHeader::new(&self.header).is_stereo_tagged()
     }
-    fn is_stereo_paired(&self) -> bool {
-        self.is_stereo_tagged() || SampleHeader::new(&self.header).sspair().is_some()
+    fn stereo_partner_address(&self) -> Result<Option<u16>, String> {
+        sspair_partner(&self.header)
     }
+}
+fn sspair_partner(header: &[u8]) -> Result<Option<u16>, String> {
+    if header.get(136..138) == Some([0xfe, 0xff].as_slice()) {
+        return Err("SSPAIR 0xfffe is unresolved and cannot be treated as a stereo partner; nothing written".into());
+    }
+    let parsed = SampleHeader::new(header);
+    if let Some(address) = parsed.sspair() {
+        return Ok(Some(address));
+    }
+    if parsed.is_stereo_tagged() {
+        return Err("Tag 0x83 without a valid SSPAIR partner is not a verified stereo pair; nothing written".into());
+    }
+    Ok(None)
 }
 #[derive(Clone, Copy)]
 pub enum SampleEdit {
@@ -107,6 +120,7 @@ fn apply_sample_header(
         SampleEdit::Loop { .. } => ("loop", HeaderEdit::Loop),
         SampleEdit::ClearLoop => ("loop clear", HeaderEdit::ClearLoop),
     };
+    let stereo_paired = sample.stereo_partner_address()?.is_some();
     let pair_caps = Capability::LoopPair;
     if sample.is_stereo_tagged() && !transport.supports(pair_caps)? {
         return Err(format!(
@@ -131,7 +145,7 @@ fn apply_sample_header(
     }
     let live = read(transport, sample.index)?;
     if live != sample.header
-        && (sample.is_stereo_paired()
+        && (stereo_paired
             || !SampleHeader::new(&sample.header).mono_flag_changed(SampleHeader::new(&live)))
     {
         return Err(format!(
@@ -142,7 +156,7 @@ fn apply_sample_header(
         ));
     }
     sample.header = live;
-    let mut partner = if sample.is_stereo_paired() {
+    let mut partner = if sample.stereo_partner_address()?.is_some() {
         Some(locate_partner(&sample, &names, transport)?)
     } else {
         None
@@ -308,10 +322,9 @@ fn locate_partner(
     // SSPAIR stores internal block addresses, not LIST indices. Resolve both
     // directions through Sample block addresses in the sampler's Zone records.
     let address = |h: &[u8]| -> Result<[u8; 2], String> {
-        SampleHeader::new(h)
-            .sspair()
+        sspair_partner(h)?
             .map(u16::to_le_bytes)
-            .ok_or("Missing stereo partner address; nothing written".into())
+            .ok_or_else(|| "Missing stereo partner address; nothing written".into())
     };
     let partner_address = address(&sample.header)?;
     let programs = metadata::program_names(x)?;

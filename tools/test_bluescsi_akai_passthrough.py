@@ -11,10 +11,24 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 from bluescsi_akai_passthrough import Akai, NO_SAMPLE_HEADER, main, operate, run, sample_sysex, septets, split_upload, transfer_cdb
 from bluescsi_akai_info import parse_sample
+from bluescsi_akai_list import encode_name
 from bluescsi_scsi_bridge import (CAPS_TAG, FULL_IN_FLAG, MAX_PCM_64_DATA_IN, MAX_PCM_DATA_IN, PCM_64_FLAGS,
                                  PCM_64_READ_CDB, PCM_IN_32_TAG, PCM_IN_64_TAG, PCM_IN_FLAG, PCM_IN_TAG,
                                  USB_IN_FLAG, USB_IN_REPLY_FLAG, USB_IN_TAG,
                                  BridgeError, Command, REPLY, REQUEST, Reply, ScsiBridge)
+
+
+def sample_header_reply(index, name, *, tag=3, sspair=0xffff):
+    raw = bytearray(192)
+    raw[:3] = bytes((3, 1, 60))
+    raw[0] = tag
+    raw[3:15] = encode_name(name)
+    raw[15], raw[19] = 0x80, 3
+    raw[136:138] = sspair.to_bytes(2, "little")
+    nibbles = bytearray(2 * len(raw))
+    nibbles[::2] = bytes(byte & 15 for byte in raw)
+    nibbles[1::2] = bytes(byte >> 4 for byte in raw)
+    return bytes.fromhex("f047000b48") + septets(index, 2) + nibbles + b"\xf7"
 
 
 class UploadCliTests(unittest.TestCase):
@@ -513,6 +527,101 @@ class HybridTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(read.call_args_list), 4)
             bridge_type.return_value.probe.assert_not_awaited()
             download.assert_not_awaited()
+
+    async def test_split_upload_rejects_non_tail_header_mismatch_tag_or_sspair_before_write(self):
+        args = SimpleNamespace(hybrid=True, target=6, pipeline=1, block_bytes=65536, stream_data_out=True,
+                               pio_data_out=True, readback_window_bytes=16384, name="NEW", timing=False)
+        cases = (
+            ("tag-83", [sample_header_reply(0, "FIRST", tag=0x83), sample_header_reply(1, "LAST")],
+             "0x83-tagged"),
+            ("sspair", [sample_header_reply(0, "FIRST", sspair=0x1234), sample_header_reply(1, "LAST")],
+             "stereo-paired"),
+            ("name", [sample_header_reply(0, "OTHER"), sample_header_reply(1, "LAST")],
+             "does not match LIST"),
+        )
+        for label, replies, message in cases:
+            with self.subTest(case=label), \
+                    patch("bluescsi_akai_passthrough.list_samples", return_value=["FIRST", "LAST"]) as lists, \
+                    patch("bluescsi_akai_passthrough.exchange", side_effect=replies) as exchange, \
+                    patch("bluescsi_akai_passthrough.parse_status") as status, \
+                    patch("bluescsi_akai_passthrough.write_line") as write, \
+                    patch("bluescsi_akai_passthrough.read_line",
+                          side_effect=[b"SCP1WRITE-1", b"AKAI-BULK-STREAM-WIDE-1"]), \
+                    patch("bluescsi_akai_passthrough.ScsiBridge") as bridge:
+                with self.assertRaisesRegex(ValueError, message) as raised:
+                    await split_upload(args, 12, (22050, 1, b"\0\0"))
+                if label == "tag-83":
+                    self.assertNotIn("stereo", str(raised.exception))
+            written = [c.args[1] for c in write.call_args_list]
+            self.assertEqual(written, [b"SCP1WRITECAPS\n", b"BPSRWCAPS\n"])
+            self.assertFalse(any(line.startswith(b"SCP1WRITE ") for line in written))
+            lists.assert_called_once_with(12)
+            exchange.assert_called_once_with(12, b"SDAT 0000")
+            status.assert_not_called()
+            bridge.assert_not_called()
+
+    async def test_split_upload_rejects_duplicate_and_pair_conflicts_before_sdat(self):
+        cases = (
+            ("target-duplicate", "DUP", ["OTHER", "DUP"], "unique sample name"),
+            ("list-duplicates", "NEW", ["DUP", "DUP"], "Duplicate sample name in LIST"),
+            ("left-opposite", "ABCDEFGHIJ-L", ["ABCDEFGHIJ-R"], "opposite -L/-R"),
+            ("right-opposite", "ABCDEFGHIJ-R", ["ABCDEFGHIJ-L"], "opposite -L/-R"),
+        )
+        for label, name, names, message in cases:
+            with self.subTest(case=label):
+                args = SimpleNamespace(hybrid=True, target=6, pipeline=1, block_bytes=65536,
+                                       stream_data_out=True, pio_data_out=True,
+                                       readback_window_bytes=16384, name=name, timing=False)
+                with patch("bluescsi_akai_passthrough.list_samples", return_value=names) as lists, \
+                        patch("bluescsi_akai_passthrough.exchange") as exchange, \
+                        patch("bluescsi_akai_passthrough.write_line") as write, \
+                        patch("bluescsi_akai_passthrough.read_line",
+                              side_effect=[b"SCP1WRITE-1", b"AKAI-BULK-STREAM-WIDE-1"]), \
+                        patch("bluescsi_akai_passthrough.ScsiBridge") as bridge:
+                    with self.assertRaisesRegex(ValueError, message):
+                        await split_upload(args, 12, (22050, 1, b"\0\0"))
+                written = [c.args[1] for c in write.call_args_list]
+                self.assertEqual(written, [b"SCP1WRITECAPS\n", b"BPSRWCAPS\n"])
+                lists.assert_called_once_with(12)
+                exchange.assert_not_called()
+                bridge.assert_not_called()
+
+    async def test_split_upload_pair_guard_uses_fixed_12_byte_name(self):
+        for name, existing in (("TEST-L", "TEST-R"), ("LIFE ST-L", "LIFE ST-R")):
+            with self.subTest(name=name):
+                args = SimpleNamespace(hybrid=True, target=6, pipeline=1, block_bytes=65536,
+                                       stream_data_out=True, pio_data_out=True,
+                                       readback_window_bytes=16384, name=name, timing=False)
+                with patch("bluescsi_akai_passthrough.list_samples", return_value=[existing]), \
+                        patch("bluescsi_akai_passthrough.exchange",
+                              side_effect=[sample_header_reply(0, existing), b"not-no-header"]) as exchange, \
+                        patch("bluescsi_akai_passthrough.write_line") as write, \
+                        patch("bluescsi_akai_passthrough.read_line",
+                              side_effect=[b"SCP1WRITE-1", b"AKAI-BULK-STREAM-WIDE-1"]), \
+                        patch("bluescsi_akai_passthrough.ScsiBridge") as bridge:
+                    with self.assertRaisesRegex(ValueError, "Append candidate"):
+                        await split_upload(args, 12, (22050, 1, b"\0\0"))
+                self.assertEqual(exchange.call_count, 2)
+                self.assertEqual([c.args[1] for c in write.call_args_list],
+                                 [b"SCP1WRITECAPS\n", b"BPSRWCAPS\n"])
+                bridge.assert_not_called()
+
+    async def test_split_upload_rejects_255_entries_before_write(self):
+        args = SimpleNamespace(hybrid=True, target=6, pipeline=1, block_bytes=65536, stream_data_out=True,
+                               pio_data_out=True, readback_window_bytes=16384, name="NEW", timing=False)
+        names = [f"S{index:03d}" for index in range(255)]
+        with patch("bluescsi_akai_passthrough.list_samples", return_value=names), \
+                patch("bluescsi_akai_passthrough.exchange") as exchange, \
+                patch("bluescsi_akai_passthrough.write_line") as write, \
+                patch("bluescsi_akai_passthrough.read_line",
+                      side_effect=[b"SCP1WRITE-1", b"AKAI-BULK-STREAM-WIDE-1"]), \
+                patch("bluescsi_akai_passthrough.ScsiBridge") as bridge:
+            with self.assertRaisesRegex(ValueError, "available slot"):
+                await split_upload(args, 12, (22050, 1, b"\0\0"))
+        written = [c.args[1] for c in write.call_args_list]
+        self.assertEqual(written, [b"SCP1WRITECAPS\n", b"BPSRWCAPS\n"])
+        exchange.assert_not_called()
+        bridge.assert_not_called()
 
     async def test_list_stays_in_akai_cdc(self):
         args = SimpleNamespace(action="list", port="test", hybrid=True, target=6)

@@ -10,6 +10,7 @@ use std::io::{self, Read, Write};
 pub mod editing;
 mod firmware;
 mod hardware;
+mod inquiry;
 #[cfg(all(feature = "macos-transport", target_os = "macos"))]
 pub mod macos_transport;
 pub mod metadata;
@@ -27,6 +28,7 @@ pub use firmware::{
     CancelOutcome, Capability, FirmwareVersion, UploadBoundary, UploadSession, HYBRID_TEARDOWN,
 };
 pub use hardware::{HardwareStatus, Presence};
+pub use inquiry::SamplerModel;
 pub use panel::{MultiPage, PanelMode, PanelPage, PanelState, ProgramEditPage, SinglePage};
 pub use sample::{
     scan_inventory, select_sample_for_play, AkaiCatalog, AuditionFrame, GroupedSampleEntry,
@@ -41,7 +43,10 @@ pub use scp1::{
 pub use text::decode_hex;
 pub use text::pcm::{select_cdc_sample_for_play, CdcPcmMode};
 pub use text::timed_pcm::{probe_timed_pcm, read_timed_pcm_window, TIMED_PCM_WINDOW_FRAMES};
-pub use text::{AkaiTextClient, PreparedSplitAppend, ProgramId, ReadError, SplitAppendResult};
+pub use text::{
+    AkaiTextClient, PreparedSplitAppend, ProgramId, ReadError, SplitAppendResult, SplitSamplePcm,
+    SplitSampleResult,
+};
 
 /// Wire codecs for clients that still handle raw AKAI SysEx replies.
 pub mod sysex {

@@ -4,8 +4,9 @@ pub(crate) mod pcm;
 mod program;
 mod split;
 pub(crate) mod timed_pcm;
+mod xl_delete;
 pub use program::{ProgramId, ReadError};
-pub use split::{PreparedSplitAppend, SplitAppendResult};
+pub use split::{PreparedSplitAppend, SplitAppendResult, SplitSamplePcm, SplitSampleResult};
 
 use crate::{
     invalid, panel,
@@ -23,6 +24,7 @@ const MAX_LINE: usize = 3 + 2 * 4096;
 pub struct AkaiTextClient<'a, P: Read + Write + ?Sized> {
     port: &'a mut P,
     failed: bool,
+    xl_mode: bool,
 }
 
 impl<'a, P: Read + Write + ?Sized> AkaiTextClient<'a, P> {
@@ -31,6 +33,7 @@ impl<'a, P: Read + Write + ?Sized> AkaiTextClient<'a, P> {
         let mut client = Self {
             port,
             failed: false,
+            xl_mode: false,
         };
         let reply = client.command(crate::Capability::Info.probe())?;
         if reply != crate::Capability::Info.reply() {
@@ -56,9 +59,13 @@ impl<'a, P: Read + Write + ?Sized> AkaiTextClient<'a, P> {
         self.metadata("LIST", |reply| sample::list_entries(sample::names(reply)?))
     }
 
-    /// Group uniquely named `-L`/`-R` candidates with two XL stereo tags at
-    /// their first position in LIST. Only candidate headers are read; partner
-    /// pointers are not verified. Keep the sampler inventory unchanged during the scan.
+    /// Group uniquely named fixed 12-byte `-L`/`-R` candidates at their first
+    /// position in LIST when both headers are XL with valid, distinct reciprocal
+    /// `SSPAIR` segment links in reverse LIST/segment order. The `0x03`/`0x83`
+    /// leading tag bit is a separate attribute and is not used for grouping.
+    /// Only candidate headers are read; the result is display grouping and does
+    /// not prove reciprocal Zone/SBADD links or playback. Keep the sampler
+    /// inventory unchanged during the scan.
     pub fn list_samples_grouped(&mut self) -> io::Result<Vec<GroupedSampleEntry>> {
         let entries = self.list_samples()?;
         let result = sample::group_entries(entries, |slot| self.sample_info(slot));
@@ -76,6 +83,11 @@ impl<'a, P: Read + Write + ?Sized> AkaiTextClient<'a, P> {
     /// Read available sample RAM and header blocks.
     pub fn sample_memory(&mut self) -> io::Result<SampleMemory> {
         self.metadata("STAT", sample::memory)
+    }
+
+    /// Identify the connected sampler from the INQUIRY metadata response.
+    pub fn sampler_model(&mut self) -> io::Result<crate::SamplerModel> {
+        self.metadata("INQUIRY", |reply| Ok(crate::inquiry::model(reply)))
     }
 
     /// Read the current front-panel mode without changing it. Requires firmware with `MODE`.

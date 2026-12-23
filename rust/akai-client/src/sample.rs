@@ -2,6 +2,137 @@ use std::{collections::HashMap, io};
 
 use crate::invalid;
 
+pub(crate) fn xl_catalog_pairs(
+    names: &[[u8; 12]],
+    headers: &[Vec<u8>],
+) -> io::Result<Vec<(usize, usize)>> {
+    if names.len() != headers.len() {
+        return Err(invalid(
+            "AKAI sample catalogue names and headers differ in length",
+        ));
+    }
+    let mut by_name = HashMap::with_capacity(names.len());
+    for (index, name) in names.iter().enumerate() {
+        if by_name.insert(*name, index).is_some() {
+            return Err(invalid("AKAI sample catalogue contains duplicate names"));
+        }
+    }
+    let mut segments = Vec::with_capacity(headers.len());
+    let mut used_segments = HashMap::with_capacity(headers.len());
+    for (index, (name, header)) in names.iter().zip(headers).enumerate() {
+        if header.len() < 138 || header[15] != 0x80 || &header[3..15] != name {
+            return Err(invalid(format!(
+                "AKAI sample #{index} header is inconsistent with the XL catalogue name"
+            )));
+        }
+        let value = u16::from_le_bytes([header[136], header[137]]);
+        let segment = match value {
+            0xffff => None,
+            0xfffe => {
+                return Err(invalid(format!(
+                    "AKAI sample #{index} has unresolved SSPAIR 0xfffe"
+                )));
+            }
+            value => {
+                let delta = value.checked_sub(0x9000).ok_or_else(|| {
+                    invalid(format!(
+                        "AKAI sample #{index} has invalid SSPAIR segment {value:#06x}"
+                    ))
+                })?;
+                if delta % 12 != 0 || delta / 12 >= 1006 {
+                    return Err(invalid(format!(
+                        "AKAI sample #{index} has invalid SSPAIR segment {value:#06x}"
+                    )));
+                }
+                if used_segments.insert(value, index).is_some() {
+                    return Err(invalid(format!(
+                        "AKAI sample catalogue contains duplicate SSPAIR segment {value:#06x}"
+                    )));
+                }
+                Some(value)
+            }
+        };
+        segments.push(segment);
+    }
+    let fixed_side = |name: &[u8; 12]| match [name[10], name[11]] {
+        [0x27, 0x16] => Some(false),
+        [0x27, 0x1c] => Some(true),
+        _ => None,
+    };
+    let mut pairs = Vec::new();
+    for (index, name) in names.iter().enumerate() {
+        let Some(is_right) = fixed_side(name) else {
+            if segments[index].is_some() {
+                return Err(invalid(format!(
+                    "AKAI sample #{index} has a stereo SSPAIR segment without a fixed -L/-R name"
+                )));
+            }
+            continue;
+        };
+        let mut partner_name = *name;
+        partner_name[11] = if is_right { 0x16 } else { 0x1c };
+        let Some(&partner_index) = by_name.get(&partner_name) else {
+            if segments[index].is_none() {
+                continue;
+            }
+            return Err(invalid(format!(
+                "AKAI fixed stereo channel sample #{index} has no matching partner"
+            )));
+        };
+        let (left, right) = if is_right {
+            (partner_index, index)
+        } else {
+            (index, partner_index)
+        };
+        let (Some(left_segment), Some(right_segment)) = (segments[left], segments[right]) else {
+            return Err(invalid(format!(
+                "AKAI fixed stereo pair samples #{left} and #{right} lacks a valid SSPAIR segment (0xffff is standalone)"
+            )));
+        };
+        if left_segment == right_segment {
+            return Err(invalid(format!(
+                "AKAI fixed stereo pair samples #{left} and #{right} share SSPAIR segment {left_segment:#06x}"
+            )));
+        }
+        let left_own_segment = right_segment;
+        let right_own_segment = left_segment;
+        if (left < right) != (left_own_segment < right_own_segment) {
+            return Err(invalid(format!(
+                "AKAI fixed stereo pair samples #{left} and #{right} SSPAIR segments do not match LIST order"
+            )));
+        }
+        if !is_right {
+            pairs.push((left, right));
+        }
+    }
+    Ok(pairs)
+}
+
+pub(crate) fn reject_resident_xl_83<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    headers: &[Vec<u8>],
+    denial: &str,
+    inquiry: impl FnOnce() -> Result<bool, String>,
+) -> io::Result<()> {
+    let Some((slot, (name, _))) = names
+        .into_iter()
+        .zip(headers)
+        .enumerate()
+        .find(|(_, (_, header))| header.first() == Some(&0x83))
+    else {
+        return Ok(());
+    };
+    match inquiry() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(invalid(format!(
+            "resident 0x83-tagged XL sample {name:?} at slot {slot} prevents safe XL writes; this firmware does not confirm mixed 0x03/0x83 tag support (CD3000XL mixed tag support is ROM-based and not hardware tested); {denial}"
+        ))),
+        Err(error) => Err(invalid(format!(
+            "resident 0x83-tagged XL sample {name:?} at slot {slot} prevents safe XL writes; INQUIRY mixed 0x03/0x83 tag check failed: {error}; {denial}"
+        ))),
+    }
+}
+
 /// Complete SysEx reply indicating that a sample header is unavailable.
 pub const NO_HEADER: &[u8] = b"\xf0\x47\x00\x16\x48\x01\xf7";
 /// AKAI name character table, indexed by the encoded byte value.
@@ -21,10 +152,12 @@ pub struct SampleListEntry {
 pub enum GroupedSampleEntry {
     /// Not grouped; this does not imply that the sample is mono.
     Single(SampleListEntry),
-    /// Unique `-L`/`-R` names with XL stereo tags on both headers.
-    /// The reciprocal partner pointers are not verified.
+    /// Unique fixed 12-byte `-L`/`-R` names with XL headers and valid,
+    /// distinct reciprocal `SSPAIR` segment links in reverse LIST/segment order.
+    /// The `0x03`/`0x83` leading tag bit is not used for grouping.
     Stereo {
-        /// Common display name without the `-L` and `-R` suffixes.
+        /// Common display base name without the fixed `-L`/`-R` suffixes
+        /// or trailing spaces.
         name: String,
         /// Zero-based LIST slot of the `-L` sample.
         left_slot: u8,
@@ -206,7 +339,7 @@ pub fn scan_inventory(client: &mut (impl AkaiCatalog + ?Sized)) -> io::Result<Sa
         ));
     }
     let grouped = group_entries_by_tag(entries, |entry| {
-        Ok(samples[usize::from(entry.slot)].header[0] == 0x83)
+        Ok(samples[usize::from(entry.slot)].header.clone())
     })?;
     Ok(SampleInventory {
         samples,
@@ -337,7 +470,7 @@ pub(crate) fn group_entries(
     mut read_info: impl FnMut(u8) -> io::Result<Option<SampleInfo>>,
 ) -> io::Result<Vec<GroupedSampleEntry>> {
     group_entries_by_tag(entries, |entry| match read_info(entry.slot)? {
-        Some(info) if info.name == entry.name => Ok(info.header[0] == 0x83),
+        Some(info) if info.name == entry.name => Ok(info.header),
         _ => Err(invalid(format!(
             "sample header at slot {} no longer matches LIST name {:?}",
             entry.slot, entry.name
@@ -347,18 +480,23 @@ pub(crate) fn group_entries(
 
 fn group_entries_by_tag(
     entries: Vec<SampleListEntry>,
-    mut tagged: impl FnMut(&SampleListEntry) -> io::Result<bool>,
+    mut read_header: impl FnMut(&SampleListEntry) -> io::Result<Vec<u8>>,
 ) -> io::Result<Vec<GroupedSampleEntry>> {
     fn channel(name: &str) -> Option<(&str, usize)> {
-        let (base, suffix) = name.rsplit_once('-')?;
+        let bytes = name.as_bytes();
+        if bytes.len() != 12 || bytes[10] != b'-' {
+            return None;
+        }
+        let side = match bytes[11] {
+            b'L' => 0,
+            b'R' => 1,
+            _ => return None,
+        };
+        let base = name[..10].trim_end();
         if base.is_empty() || base.contains('?') {
             return None;
         }
-        match suffix {
-            "L" => Some((base, 0)),
-            "R" => Some((base, 1)),
-            _ => None,
-        }
+        Some((base, side))
     }
 
     let mut candidates: HashMap<&str, [Vec<usize>; 2]> = HashMap::new();
@@ -378,14 +516,27 @@ fn group_entries_by_tag(
             let [left, right] = &candidates[base];
             if let ([left], [right]) = (left.as_slice(), right.as_slice()) {
                 let (left, right) = (*left, *right);
-                if index == left.min(right) && tagged(&entries[left])? && tagged(&entries[right])? {
-                    grouped.push(GroupedSampleEntry::Stereo {
-                        name: base.to_owned(),
-                        left_slot: entries[left].slot,
-                        right_slot: entries[right].slot,
-                    });
-                    skip[left.max(right)] = true;
-                    continue;
+                if index == left.min(right) {
+                    let mut pair = [
+                        (entries[left].slot, left, read_header(&entries[left])?),
+                        (entries[right].slot, right, read_header(&entries[right])?),
+                    ];
+                    pair.sort_by_key(|item| item.0);
+                    let names = [
+                        encode_name(&entries[pair[0].1].name)?,
+                        encode_name(&entries[pair[1].1].name)?,
+                    ];
+                    let headers = [pair[0].2.clone(), pair[1].2.clone()];
+                    let pairs = xl_catalog_pairs(&names, &headers);
+                    if let Ok([(pair_left, pair_right)]) = pairs.as_deref() {
+                        grouped.push(GroupedSampleEntry::Stereo {
+                            name: base.to_owned(),
+                            left_slot: entries[pair[*pair_left].1].slot,
+                            right_slot: entries[pair[*pair_right].1].slot,
+                        });
+                        skip[left.max(right)] = true;
+                        continue;
+                    }
                 }
             }
         }

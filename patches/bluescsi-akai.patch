@@ -3727,10 +3727,10 @@ index 0000000000000000000000000000000000000000..ac09466065922a39b3f58b6ac925f057
 \ No newline at end of file
 diff --git a/src/BlueSCSI_akai_serial.h b/src/BlueSCSI_akai_serial.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..e820ae951f22cad66ee398fe78d031c509cc9658
+index 0000000000000000000000000000000000000000..6a82b5f35797c669f70e597a02b1e9b87edb8697
 --- /dev/null
 +++ b/src/BlueSCSI_akai_serial.h
-@@ -0,0 +1,1611 @@
+@@ -0,0 +1,1653 @@
 +/// @file
 +/// @brief USB CDC command dispatch and SDS upload state for the AKAI initiator.
 +#pragma once
@@ -3761,6 +3761,37 @@ index 0000000000000000000000000000000000000000..e820ae951f22cad66ee398fe78d031c5
 +{
 +    return scsiInitiatorRunCommand(akaiTarget, cdb, sizeof(cdb), in, inLen,
 +                                   out, outLen, false, 0, true, dataPhaseUs, akaiBulkService, akaiBulkServiceContext);
++}
++
++/// @brief Read SCSI INQUIRY data from the fixed sampler target and format it as hex.
++/// @param[out] response Buffer for `OK <lowercase hex>` plus LF or an error line.
++/// @param capacity Response buffer capacity in bytes.
++/// @return Reply length, or the snprintf result for errors.
++/// @note Uses fixed INQUIRY CDBs only; it does not change mode, disable anything or issue writes.
++size_t akaiInquiry(char *response, size_t capacity)
++{
++    constexpr uint8_t read11[6] = {0x12, 0x00, 0x00, 0x00, 0x0b, 0x00};
++    constexpr uint8_t read36[6] = {0x12, 0x00, 0x00, 0x00, 0x24, 0x00};
++    constexpr uint8_t prefix[] = {0x03, 0x00, 0x01, 0x01, 0x20, 0x00, 0x00, 0x00, 0x41, 0x4b, 0x41};
++    uint8_t reply[36] = {};
++    int status = akaiCommand(read11, reply, 11);
++    if (status) return snprintf(response, capacity, "ERR inquiry-status %d\n", status);
++    size_t count = 11;
++    if (!memcmp(reply, prefix, sizeof(prefix)))
++    {
++        status = akaiCommand(read36, reply, 36);
++        if (status) return snprintf(response, capacity, "ERR inquiry-status %d\n", status);
++        count = 36;
++    }
++    memcpy(response, "OK ", 3);
++    constexpr char hex[] = "0123456789abcdef";
++    for (size_t i = 0; i < count; ++i)
++    {
++        response[3 + 2*i] = hex[reply[i] >> 4];
++        response[4 + 2*i] = hex[reply[i] & 15];
++    }
++    response[3 + 2*count] = '\n';
++    return 4 + 2*count;
 +}
 +
 +constexpr uint8_t akaiEnable[6] = {0x09, 0, 1, 0, 0, 0};  ///< Enable standard MIDI-over-SCSI mode.
@@ -4366,6 +4397,7 @@ index 0000000000000000000000000000000000000000..e820ae951f22cad66ee398fe78d031c5
 +        const bool retiredPanelWrite = !overflow && lineLen >= 7 && memcmp(line, "MODESET", 7) == 0;
 +        const bool hardwareStatus = !overflow && lineLen == 6 && memcmp(line, "HWSTAT", 6) == 0;
 +        const bool hardwareCaps = !overflow && lineLen == 6 && memcmp(line, "HWCAPS", 6) == 0;
++        const bool inquiry = !overflow && lineLen == 7 && memcmp(line, "INQUIRY", 7) == 0;
 +        const bool globalRead = !overflow && lineLen == 4 && memcmp(line, "GDAT", 4) == 0;
 +        const bool globalCaps = !overflow && lineLen == 8 && memcmp(line, "GDATCAPS", 8) == 0;
 +        const bool globalWriteCaps = !overflow && lineLen == 8 && memcmp(line, "GSETCAPS", 8) == 0;
@@ -4560,6 +4592,16 @@ index 0000000000000000000000000000000000000000..e820ae951f22cad66ee398fe78d031c5
 +                switchAfterReply = true;
 +                length = snprintf(response, sizeof(response), "OK SCP1-1\n");
 +            }
++            return;
++        }
++        if (inquiry)
++        {
++            if (initiatorId != 7)
++                length = snprintf(response, sizeof(response), "ERR initiator-id-must-be-7\n");
++            else if (upload.remaining || bulkUpload.remaining || cdbSession || workKeygroupPending)
++                length = snprintf(response, sizeof(response), "ERR transfer-active\n");
++            else
++                length = akaiInquiry(response, sizeof(response));
 +            return;
 +        }
 +        if (cdbCaps || cdbRead || cdbSession)

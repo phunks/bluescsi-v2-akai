@@ -33,21 +33,88 @@ fallback is performed. Use `Scp1Client::download_pcm` on a port already in
 SCP1 mode. The legacy AKAI CDC functions
 `download_pcm` (`BPSR`/`BPSR4`/`BPSRW`) and `upload_pcm` (`BBHD`/`BBDT`),
 and their `ReadMode` type, are deprecated but retained for compatibility.
-For uploads, use the `SCP1WRITE` split-control workflow: prepare the header
-over AKAI CDC and send only PCM over SCP1. Use
-`AkaiTextClient::prepare_split_append` and `append_split_prepared` on a port
-that starts in AKAI text mode (Hybrid firmware, target ID 6). Do not send
-`SCP1BEGIN`: `SCP1WRITE` itself switches to binary and the final successful
-PCM reply switches back to text on the same connection. The API checks
-`SCP1WRITECAPS` and `BPSRTCAPS`, verifies the header (including full-range,
-non-looping playback) and all PCM bytes, and returns the firmware's PCM SCSI
-timings. Cancellation is only supported
-before `SCP1WRITE`. Close the port after a failure and inspect sampler RAM
-before trying again. See the
+For uploads, use `AkaiTextClient::append_split_sample`:
+
+```rust,ignore
+fn append_split_sample(
+    &mut self,
+    name: &str,
+    rate: u16,
+    pcm: SplitSamplePcm<'_>,
+    progress: impl FnMut(AppendProgress) -> ControlFlow<()>,
+) -> Result<SplitSampleResult, AppendError>
+```
+
+`SplitSamplePcm` and `SplitSampleResult` are exported at the crate root:
+`SplitSamplePcm::Mono(&[u8])` and
+`SplitSamplePcm::Stereo { left: &[u8], right: &[u8] }` select one or two
+channels; `SplitSampleResult::Mono(SplitAppendResult)` and
+`SplitSampleResult::Stereo { left: SplitAppendResult, right: SplitAppendResult }`
+return their verified results. Each PCM slice is signed 16-bit little-endian
+mono per channel; `rate` is 11025, 22050 or 44100 Hz. For stereo, pass the
+base `name`: the call uploads the `NAME-L` and `NAME-R` Samples.
+
+```rust,ignore
+use bluescsi_akai_client::{AkaiTextClient, SplitSamplePcm, SplitSampleResult};
+use std::ops::ControlFlow;
+
+let mut text = AkaiTextClient::connect(&mut port)?;
+let result = text.append_split_sample(
+    "KICK",
+    44100,
+    SplitSamplePcm::Mono(&kick_pcm),
+    |_| ControlFlow::Continue(()),
+)?;
+if let SplitSampleResult::Mono(mono) = result {
+    println!("KICK at slot {}", mono.sample.slot);
+}
+let result = text.append_split_sample(
+    "SNARE",
+    44100,
+    SplitSamplePcm::Stereo { left: &snare_left, right: &snare_right },
+    |_| ControlFlow::Continue(()),
+)?;
+if let SplitSampleResult::Stereo { left, right } = result {
+    println!("SNARE at slots {} and {}", left.sample.slot, right.sample.slot);
+}
+```
+
+- `list_samples_grouped()` is display-only. Do not use it to choose append
+  names, pair channels, or derive slots. Mono uploads one Sample; stereo
+  uploads two.
+- Slot numbers are not fixed IDs. The crate checks that the required candidate
+  slot is vacant (both candidate slots for stereo) and that capacity is
+  available, rechecking the live LIST before writing; do not calculate append
+  or result slots in the caller. Keep exclusive access to the sampler for the
+  whole upload. After any deletion or insertion, verify against the actual slot
+  numbers in the fresh live `LIST`, not previously returned indices.
+- The upload writes only the PCM Samples (`-L`/`-R` for stereo); it does not
+  write Zones or stereo tags/pointers. To pair them, assign both Samples to
+  Zones in the same Keygroup separately, then use `operations::prepare_stereo`
+  and `SPTR` with `AKAI-SPTR-2` (`InitiatorAkaiStereoPointers=true`), and
+  verify both final headers and reciprocal links.
+- If L succeeds and R fails, RAM may contain a partial change. Close the port,
+  inspect the sampler RAM and live LIST, and never automatically resend either
+  channel. Do the same after any upload error.
+
+The call uses the `SCP1WRITE` split-control workflow on a port that starts in
+AKAI text mode (Hybrid firmware, target ID 6): prepare the header over AKAI
+CDC and send only PCM over SCP1. Do not send `SCP1BEGIN`: `SCP1WRITE` itself
+switches to binary and the final successful PCM reply switches back to text on
+the same connection. The API checks `SCP1WRITECAPS` and `BPSRTCAPS`, verifies
+the header (including full-range, non-looping playback) and all PCM bytes, and
+returns the firmware's PCM SCSI timings. `Break(())` cancels only before
+writing starts. Close the port after a failure and inspect sampler RAM before
+trying again. See the
 [CDC protocol reference](../../docs/cdc-protocol.md#split-control-pcm-upload-scp1write)
-and the Python CLI's `--hybrid upload … --split-control --roundtrip-timing` path. The crate's
-direct SCP1 upload APIs (`prepare_append`, `append_prepared`, `append_sample`,
-and `append_stereo_channel`) are deprecated and retained for compatibility.
+and the Python CLI's `--hybrid upload … --split-control --roundtrip-timing` path.
+
+The lower-level split APIs (`prepare_split_append`/`append_split_prepared` and
+their `_fast`, `append_split_right_channel`, and batch variants) remain
+available for compatibility, but new callers should use
+`append_split_sample`. The crate's direct SCP1 upload APIs (`prepare_append`,
+`append_prepared`, `append_sample`, and `append_stereo_channel`) are
+deprecated and retained for compatibility.
 
 For legacy SDS and Bulk text uploads, `UploadSession` tracks command boundaries
 and possible RAM changes. Call `begin_command` before sending and `after_reply`
@@ -55,18 +122,19 @@ only after receiving a complete reply. `cancel` sends and checks the handshake
 only while an upload is open; `DONE` closes it before verification. An
 in-flight BPCM or final readback must finish before its result can be discarded.
 
-`prepare_split_mono_append` permits resident native stereo samples and checks
-their headers and the existing list before and after each append. The
-Hybrid Zones-only stereo workflow takes a fresh mono plan for each channel
-and does not write native links. It uses `append_split_right_channel` for
-R so the PCM can be verified even if the sampler populates stereo fields.
-The caller must verify any resulting reciprocal links using the actual Zone
-addresses before accepting the pair. The conservative `prepare_split_append`
-still refuses to start if native stereo samples are present.
+In the lower-level split API, `prepare_split_mono_append` permits resident
+native stereo samples and checks their headers and the existing list before
+and after each append. The Hybrid Zones-only stereo workflow takes a fresh
+mono plan for each channel and does not write native links. It uses
+`append_split_right_channel` for R so the PCM can be verified even if the
+sampler populates stereo fields. The caller must verify any resulting
+reciprocal links using the actual Zone addresses before accepting the pair.
+The conservative `prepare_split_append` still refuses to start if native
+stereo samples are present.
 
 ### Fast PCM transfers
 
-- **Upload:** use the same split preparation, then call
+- **Upload (lower-level split API):** use the same split preparation, then call
   `append_split_prepared_fast` (or `append_split_right_channel_fast` for R).
   These methods check transfer completion, LIST, and headers as above, but
   do not download PCM to compare it with the source. They cannot detect
@@ -153,12 +221,15 @@ partner resolution and verification of the pair as a whole.
 - `list_samples()` returns zero-based slots and display names only; it does
   not fetch any headers or PCM.
 - `list_samples_grouped()` returns `GroupedSampleEntry` rows in LIST order.
-  A unique `NAME-L` / `NAME-R` candidate with an XL stereo tag (`0x83`) on
-  both headers becomes one `Stereo { name, left_slot, right_slot }` row at
-  the earlier position, even if the channels are separated or R comes first.
-  All other entries stay `Single`; this does not assert that they are mono.
-  Only matching name candidates incur header reads, and no PCM or reciprocal
-  partner pointers are verified. Keep the inventory unchanged during the scan.
+  A unique fixed 12-byte `NAME      -L` / `NAME      -R` candidate (10-byte base
+  padded with spaces, then `-L`/`-R`) becomes one `Stereo { name, left_slot,
+  right_slot }` row at the earlier position, even if the channels are separated
+  or R comes first, when both XL headers have valid, distinct reciprocal `SSPAIR`
+  segment links in reverse LIST/segment order. The `0x03`/`0x83` leading tag bit
+  is not used for grouping. All other entries stay `Single`; this does not assert
+  that they are mono. Only matching name candidates incur header reads, and no
+  PCM or reciprocal Zone/SBADD links are verified. Keep the inventory unchanged
+  during the scan.
 - `sample_info(slot)` reads one header and returns its name, frame count,
   root note and sample rate (when present). `Ok(None)` means the sampler
   returned the exact no-header response, not that the operation failed.
