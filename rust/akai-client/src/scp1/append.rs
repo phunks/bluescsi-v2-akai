@@ -595,6 +595,27 @@ impl<P: Read + Write + ?Sized> Scp1Client<'_, P> {
     /// }
     /// ```
     pub fn set_panel_mode(&mut self, mode: PanelMode) -> io::Result<PanelMode> {
+        self.set_panel_mode_with_spacing(mode, Duration::from_millis(200))
+    }
+
+    /// Opt-in fast path for auditioning: press and release Single or Multi
+    /// using fixed 50 ms spacing between key edges instead of the normal 200 ms.
+    /// This is hardware tuning for best-effort auditioning only. There is no
+    /// retry and no fallback if the sampler misses a key edge; readbacks and
+    /// failure handling match [`Self::set_panel_mode`], so callers must verify
+    /// success before sending Note On and treat failure as no audition.
+    pub fn set_audition_playback_mode(&mut self, mode: PanelMode) -> io::Result<PanelMode> {
+        if !matches!(mode, PanelMode::Single | PanelMode::Multi) {
+            return Err(input_error("audition playback mode requires Single or Multi"));
+        }
+        self.set_panel_mode_with_spacing(mode, Duration::from_millis(50))
+    }
+
+    fn set_panel_mode_with_spacing(
+        &mut self,
+        mode: PanelMode,
+        edge_spacing: Duration,
+    ) -> io::Result<PanelMode> {
         let (key, playback) = match mode {
             PanelMode::Single => (0, Some(PlaybackMode::Single)),
             PanelMode::Multi => (4, Some(PlaybackMode::Multi)),
@@ -605,7 +626,7 @@ impl<P: Read + Write + ?Sized> Scp1Client<'_, P> {
         };
         self.ensure_connected()?;
         let result = (|| {
-            self.tap_xl_panel_key(key)?;
+            self.tap_xl_panel_key_with_spacing(key, edge_spacing)?;
             let state = if mode == PanelMode::Sample {
                 crate::PanelState {
                     mode: self.panel_mode()?,
@@ -714,16 +735,20 @@ impl<P: Read + Write + ?Sized> Scp1Client<'_, P> {
     }
 
     fn tap_xl_panel_key(&mut self, key: u8) -> io::Result<()> {
+        self.tap_xl_panel_key_with_spacing(key, Duration::from_millis(200))
+    }
+
+    fn tap_xl_panel_key_with_spacing(&mut self, key: u8, edge_spacing: Duration) -> io::Result<()> {
         self.enter_mode(ENTER_MIDI)?;
         let mut frame = [0xf0, 0x47, 0, 0x20, 0x48, key, 0, 0xf7];
         self.send_sysex(&frame)
             .map_err(|err| panel_key_error("press", err))?;
         // Leave time for the panel loop to observe each edge separately.
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(edge_spacing);
         frame[6] = 1;
         self.send_sysex(&frame)
             .map_err(|err| panel_key_error("release", err))?;
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(edge_spacing);
         self.control(LEAVE_BULK, &[], &mut [])
     }
 

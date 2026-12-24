@@ -1928,6 +1928,72 @@ fn scp1_mode_key_does_not_fall_back_or_retry_after_playback_mismatch() {
     );
 }
 
+#[test]
+fn scp1_audition_playback_mode_matches_mode_key_readbacks_and_only_accepts_single_multi() {
+    for (target, mode, key) in [(2, PanelMode::Multi, 4), (0, PanelMode::Single, 0)] {
+        let mut fixture = metadata_fixture();
+        panel_key_controls(&mut fixture);
+        fixture.metadata(&mode_reply(target), 13);
+        fixture.metadata(&xl_page_reply(target, 0), 13);
+        fixture.metadata(&register_reply(75, target / 2), 13);
+        let mut port = Port::new(fixture.reply);
+        let mut client = Scp1Client::connect_metadata(&mut port, 6).unwrap();
+        assert_eq!(client.set_audition_playback_mode(mode).unwrap(), mode);
+        let key_frame = |edge| [0xf0, 0x47, 0, 0x20, 0x48, key, edge, 0xf7];
+        assert_eq!(
+            scp1_sysex_requests(&port.sent),
+            [
+                &key_frame(0),
+                &key_frame(1),
+                MODE_REQUEST,
+                PAGE_REQUEST,
+                PLAYBACK_REQUEST,
+            ]
+        );
+    }
+    for mode in [PanelMode::Sample, PanelMode::Effects, PanelMode::MultiEdit] {
+        let mut fixture = metadata_fixture();
+        let mut port = Port::new(fixture.reply);
+        let mut client = Scp1Client::connect_metadata(&mut port, 6).unwrap();
+        assert_eq!(
+            client
+                .set_audition_playback_mode(mode)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(scp1_sysex_requests(&port.sent).is_empty());
+    }
+}
+
+#[test]
+fn scp1_audition_playback_mode_does_not_fall_back_or_retry_after_playback_mismatch() {
+    let mut fixture = metadata_fixture();
+    panel_key_controls(&mut fixture);
+    fixture.metadata(&mode_reply(2), 13);
+    fixture.metadata(&xl_page_reply(2, 0), 13);
+    fixture.metadata(&register_reply(75, 0), 13);
+    let mut port = Port::new(fixture.reply);
+    let mut client = Scp1Client::connect_metadata(&mut port, 6).unwrap();
+    let err = client.set_audition_playback_mode(PanelMode::Multi).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("playback readback mismatch"));
+    assert_eq!(
+        client.panel_state().unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+    assert_eq!(
+        scp1_sysex_requests(&port.sent),
+        [
+            b"\xf0\x47\0\x20\x48\x04\0\xf7",
+            b"\xf0\x47\0\x20\x48\x04\x01\xf7",
+            MODE_REQUEST,
+            PAGE_REQUEST,
+            PLAYBACK_REQUEST,
+        ]
+    );
+}
+
 mod sample_messages {
     fn name(text: &str) -> [u8; 12] {
         let alphabet = b"0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ#+-.";
